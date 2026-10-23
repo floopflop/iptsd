@@ -34,6 +34,7 @@ public:
 	bool touchpad_disable = false;
 	bool touchpad_disable_on_palm = false;
 	f64 touchpad_overshoot = 0.5;
+	f64 touchpad_lift_grace_ms = 0;
 
 	// [Contacts]
 	std::string contacts_neutral = "mode";

@@ -17,8 +17,10 @@
 #include <linux/input-event-codes.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -68,6 +70,14 @@ private:
 	// Whether the device is enabled.
 	bool m_enabled = true;
 
+	// Grace period before a disappeared contact is reported as lifted. Bridges
+	// single-frame detection dropouts ("blinking") that otherwise produce ghost
+	// taps (a blink during a two-finger scroll reads as a two-finger tap).
+	f64 m_lift_grace_ms = 0;
+
+	// When each active contact index was last actually detected.
+	std::map<usize, std::chrono::steady_clock::time_point> m_last_seen {};
+
 public:
 	TouchDevice(const core::Config &config, const core::DeviceInfo &info)
 		: m_config {config},
@@ -106,6 +116,9 @@ public:
 			m_disable_on_palm = config.touchscreen_disable_on_palm;
 		}
 
+		if (info.is_touchpad())
+			m_lift_grace_ms = config.touchpad_lift_grace_ms;
+
 		const f64 diag = std::hypot(config.width, config.height);
 
 		// Resolution for X / Y is expected to be units/mm.
@@ -139,6 +152,9 @@ public:
 
 		// Find the inputs that need to be lifted
 		this->search_lifted(contacts);
+
+		// Hold recently-disappeared contacts for a short grace period.
+		this->apply_lift_grace();
 
 		if (this->is_blocked(contacts))
 			this->lift_all();
@@ -239,6 +255,40 @@ private:
 	}
 
 	/*!
+	 * Keeps contacts that disappeared less than LiftGraceMs ago out of m_lift,
+	 * so that single-frame detection dropouts do not reach userspace as
+	 * touch-up/touch-down pairs. Held indices stay in m_current so the
+	 * BTN_TOOL_* finger count remains stable during the dropout.
+	 */
+	void apply_lift_grace()
+	{
+		const auto now = std::chrono::steady_clock::now();
+
+		for (const usize &index : m_current)
+			m_last_seen[index] = now;
+
+		if (m_lift_grace_ms <= 0)
+			return;
+
+		for (auto it = m_lift.begin(); it != m_lift.end();) {
+			const auto seen = m_last_seen.find(*it);
+			const f64 elapsed =
+				seen == m_last_seen.cend()
+					? m_lift_grace_ms
+					: std::chrono::duration<f64, std::milli>(now - seen->second)
+						  .count();
+
+			if (elapsed < m_lift_grace_ms) {
+				m_current.insert(*it);
+				it = m_lift.erase(it);
+			} else {
+				m_last_seen.erase(*it);
+				++it;
+			}
+		}
+	}
+
+	/*!
 	 * Checks if the touch device should be disabled because of a palm.
 	 *
 	 * @param[in] contacts All currently active contacts.
@@ -299,6 +349,12 @@ private:
 
 		for (const usize &index : m_lift)
 			this->lift_multitouch(index);
+
+		if (reset_singletouch && m_current.find(m_single_index) != m_current.cend()) {
+			// The singletouch contact is only being held by the lift grace
+			// period; keep its state instead of lifting it for one frame.
+			reset_singletouch = false;
+		}
 
 		if (reset_singletouch) {
 			this->lift_singletouch();
