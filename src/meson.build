@@ -162,6 +162,17 @@ if tools.contains('perf')
 	)
 endif
 
+if tools.contains('perf')
+	executable(
+		'iptsd-replay',
+		'apps/replay/main.cpp',
+		install: false,
+		cpp_args: optflags,
+		dependencies: default_deps,
+		include_directories: includes,
+	)
+endif
+
 if tools.contains('plot') or tools.contains('show')
 	cairo = dependency('cairomm-1.0', required: false)
 endif
