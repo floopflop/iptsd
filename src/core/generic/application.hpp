@@ -21,6 +21,7 @@
 #include <spdlog/spdlog.h>
 
 #include <functional>
+#include <chrono>
 #include <vector>
 
 namespace iptsd::core {
@@ -138,6 +139,16 @@ protected:
 	virtual void on_touch(const std::vector<contacts::Contact<f64>> & /* unused */) {};
 
 	/*!
+	 * Monotonic timestamp of the frame being processed, in milliseconds.
+	 * Overridable so that offline replays can supply frame-based time.
+	 */
+	virtual f64 frame_time_ms()
+	{
+		using clock = std::chrono::steady_clock;
+		return std::chrono::duration<f64, std::milli>(clock::now().time_since_epoch()).count();
+	}
+
+	/*!
 	 * For running application specific code that futher processes stylus inputs.
 	 */
 	virtual void on_stylus(const ipts::samples::Stylus & /* unused */) {};
@@ -181,7 +192,7 @@ private:
 		m_heatmap = 1.0 - norm;
 
 		// Search for contacts
-		m_finder.find(m_heatmap, m_contacts);
+		m_finder.find(m_heatmap, m_contacts, this->frame_time_ms());
 
 		// Invert contact coordinates if neccessary
 		for (contacts::Contact<f64> &contact : m_contacts) {

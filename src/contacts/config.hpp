@@ -5,6 +5,7 @@
 
 #include "detection/config.hpp"
 #include "stability/config.hpp"
+#include "tracking/config.hpp"
 #include "validation/config.hpp"
 
 #include <common/types.hpp>
@@ -25,6 +26,7 @@ public:
 
 	// The configuration options for the stabilization phase.
 	stability::Config<T> stability {};
+	tracking::Config<T> tracking {};
 };
 
 } // namespace iptsd::contacts

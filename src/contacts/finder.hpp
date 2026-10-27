@@ -28,7 +28,7 @@ private:
 	detection::Detector<T, TFit> m_detector;
 
 	// Tracks contacts over multiple frames.
-	tracking::Tracker<T> m_tracker {};
+	tracking::Tracker<T> m_tracker;
 
 	// Stabilizes size and movement of contacts.
 	stability::Stabilizer<T> m_stabilizer;
@@ -39,6 +39,7 @@ private:
 public:
 	explicit Finder(const Config<T> &config)
 		: m_detector {config.detection},
+		  m_tracker {config.tracking},
 		  m_stabilizer {config.stability},
 		  m_validator {config.validation} {};
 
@@ -65,10 +66,11 @@ public:
 	 * @param[out] contacts The list of found contacts.
 	 */
 	template <int Rows, int Cols>
-	void find(const ImageBase<T, Rows, Cols> &heatmap, std::vector<Contact<T>> &contacts)
+	void find(const ImageBase<T, Rows, Cols> &heatmap, std::vector<Contact<T>> &contacts,
+	          const f64 now_ms)
 	{
 		m_detector.detect(heatmap, contacts);
-		m_tracker.track(contacts);
+		m_tracker.track(contacts, now_ms);
 		m_stabilizer.stabilize(contacts);
 		m_validator.validate(contacts);
 	}

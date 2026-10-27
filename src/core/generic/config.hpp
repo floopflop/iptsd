@@ -35,6 +35,7 @@ public:
 	bool touchpad_disable_on_palm = false;
 	f64 touchpad_overshoot = 0.5;
 	f64 touchpad_lift_grace_ms = 0;
+	f64 touchpad_position_smoothing = 0;
 
 	// [Contacts]
 	std::string contacts_neutral = "mode";
@@ -126,6 +127,9 @@ public:
 			this->contacts_position_thresh_min / diagonal,
 			this->contacts_position_thresh_max / diagonal,
 		};
+		// Remember lost contacts as long as the daemon holds their slots.
+		config.tracking.grace_ms = this->touchpad_lift_grace_ms;
+
 		config.stability.orientation_threshold = Vector2<f64> {
 			this->contacts_orientation_thresh_min / 180,
 			this->contacts_orientation_thresh_max / 180,

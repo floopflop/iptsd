@@ -75,6 +75,10 @@ private:
 	// taps (a blink during a two-finger scroll reads as a two-finger tap).
 	f64 m_lift_grace_ms = 0;
 
+	// Exponential position smoothing factor in (0, 1]; 0 or 1 disables it.
+	f64 m_position_smoothing = 0;
+	std::map<usize, Vector2<f64>> m_smoothed {};
+
 	// When each active contact index was last actually detected.
 	std::map<usize, std::chrono::steady_clock::time_point> m_last_seen {};
 
@@ -116,8 +120,10 @@ public:
 			m_disable_on_palm = config.touchscreen_disable_on_palm;
 		}
 
-		if (info.is_touchpad())
+		if (info.is_touchpad()) {
 			m_lift_grace_ms = config.touchpad_lift_grace_ms;
+			m_position_smoothing = config.touchpad_position_smoothing;
+		}
 
 		const f64 diag = std::hypot(config.width, config.height);
 
@@ -193,6 +199,7 @@ public:
 		m_current.clear();
 		m_last.clear();
 		m_lift.clear();
+		m_smoothed.clear();
 	}
 
 	/*!
@@ -332,8 +339,14 @@ private:
 			lift |= contact.mean.x() < -ox || contact.mean.x() > (ox + 1);
 			lift |= contact.mean.y() < -oy || contact.mean.y() > (oy + 1);
 
+			contacts::Contact<f64> smoothed = contact;
 			if (!lift)
-				this->emit_multitouch(contact);
+				smoothed.mean = this->smooth(index, contact.mean);
+			else
+				m_smoothed.erase(index);
+
+			if (!lift)
+				this->emit_multitouch(smoothed);
 			else
 				this->lift_multitouch(index);
 
@@ -342,13 +355,15 @@ private:
 				continue;
 
 			if (!lift) {
-				this->emit_singletouch(contact);
+				this->emit_singletouch(smoothed);
 				reset_singletouch = false;
 			}
 		}
 
-		for (const usize &index : m_lift)
+		for (const usize &index : m_lift) {
 			this->lift_multitouch(index);
+			m_smoothed.erase(index);
+		}
 
 		if (reset_singletouch && m_current.find(m_single_index) != m_current.cend()) {
 			// The singletouch contact is only being held by the lift grace
@@ -377,6 +392,25 @@ private:
 				return;
 			}
 		}
+	}
+
+	/*!
+	 * Applies exponential smoothing to a contact position. The first sample of a
+	 * contact is passed through unchanged so touch-down position is exact.
+	 */
+	Vector2<f64> smooth(const usize index, const Vector2<f64> &mean)
+	{
+		if (m_position_smoothing <= 0 || m_position_smoothing >= 1)
+			return mean;
+
+		const auto it = m_smoothed.find(index);
+		if (it == m_smoothed.end()) {
+			m_smoothed[index] = mean;
+			return mean;
+		}
+
+		it->second += m_position_smoothing * (mean - it->second);
+		return it->second;
 	}
 
 	/*!
