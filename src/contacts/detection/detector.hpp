@@ -158,6 +158,20 @@ public:
 			if (cluster.isEmpty())
 				continue;
 
+			m_clusters.push_back(std::move(cluster));
+		}
+
+		/*
+		 * Merge overlapping clusters on the spanned boxes, before padding:
+		 * two maxima inside one blob span the same cells and must become
+		 * one contact, two fingers separated by a valley span disjoint
+		 * boxes and must stay apart whatever the padding does.
+		 */
+		overlaps::merge(m_clusters, m_clusters_temp, 5);
+
+		for (auto it = m_clusters.begin(); it != m_clusters.end();) {
+			Box &cluster = *it;
+
 			// Extend the sides of the cluster by one pixel
 			cluster.min() = (cluster.min() - one).cwiseMax(0);
 			cluster.max() = (cluster.max() + one).cwiseMin(dimensions);
@@ -167,13 +181,10 @@ public:
 
 			// For gaussian fitting, the clusters should have at least 3x3 pixels
 			if (size.x() < 3 || size.y() < 3)
-				continue;
-
-			m_clusters.push_back(std::move(cluster));
+				it = m_clusters.erase(it);
+			else
+				++it;
 		}
-
-		// Merge overlapping clusters
-		overlaps::merge(m_clusters, m_clusters_temp, 5);
 
 		// Prepare clusters for gaussian fitting
 		for (const Box &cluster : m_clusters) {
