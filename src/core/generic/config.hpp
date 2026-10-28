@@ -37,6 +37,7 @@ public:
 	f64 touchpad_lift_grace_ms = 0;
 	f64 touchpad_position_smoothing = 0;
 	f64 touchpad_multi_finger_motion_scale = 1.0;
+	f64 touchpad_two_finger_motion_scale = -1.0;	/* < 0: same as MultiFingerMotionScale */
 	f64 touchpad_hysteresis_mm = 0.25;
 
 	// [Contacts]

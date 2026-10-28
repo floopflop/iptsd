@@ -81,6 +81,7 @@ private:
 	// contact keeps a persistent offset so its reported position stays
 	// continuous when the finger count changes; no pointer jumps.
 	f64 m_multi_finger_motion_scale = 1.0;
+	f64 m_two_finger_motion_scale = -1.0;
 	struct MotionScale {
 		Vector2<f64> last;
 		Vector2<f64> offset = Vector2<f64>::Zero();
@@ -147,6 +148,7 @@ public:
 			m_lift_grace_ms = config.touchpad_lift_grace_ms;
 			m_position_smoothing = config.touchpad_position_smoothing;
 			m_multi_finger_motion_scale = config.touchpad_multi_finger_motion_scale;
+			m_two_finger_motion_scale = config.touchpad_two_finger_motion_scale;
 		}
 
 		const f64 diag = std::hypot(config.width, config.height);
@@ -507,9 +509,19 @@ private:
 		const Vector2<f64> delta = mean - m.last;
 		m.last = mean;
 
-		if (m_current.size() >= 2 && m_multi_finger_motion_scale > 0 &&
-		    m_multi_finger_motion_scale < 1)
-			m.offset += delta * (m_multi_finger_motion_scale - 1);
+		/*
+		 * Two fingers (scroll, pinch) and three or more (swipes) can be
+		 * scaled separately; the two-finger scale falls back to the
+		 * multi-finger one when unset.
+		 */
+		f64 scale = 1.0;
+		if (m_current.size() == 2)
+			scale = m_two_finger_motion_scale >= 0 ? m_two_finger_motion_scale : m_multi_finger_motion_scale;
+		else if (m_current.size() >= 3)
+			scale = m_multi_finger_motion_scale;
+
+		if (scale > 0 && scale < 1)
+			m.offset += delta * (scale - 1);
 
 		Vector2<f64> out = mean + m.offset;
 		out.x() = std::clamp(out.x(), 0.0, 1.0);
