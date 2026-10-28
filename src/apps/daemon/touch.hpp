@@ -75,6 +75,18 @@ private:
 	// taps (a blink during a two-finger scroll reads as a two-finger tap).
 	f64 m_lift_grace_ms = 0;
 
+	// Motion scale applied while two or more fingers are down (scroll, pinch,
+	// swipe). libinput derives scroll distance from finger travel with no speed
+	// setting of its own, so this is where scroll speed can be adjusted. Each
+	// contact keeps a persistent offset so its reported position stays
+	// continuous when the finger count changes; no pointer jumps.
+	f64 m_multi_finger_motion_scale = 1.0;
+	struct MotionScale {
+		Vector2<f64> last;
+		Vector2<f64> offset = Vector2<f64>::Zero();
+	};
+	std::map<usize, MotionScale> m_mscale {};
+
 	// Exponential position smoothing factor in (0, 1]; 0 or 1 disables it.
 	f64 m_position_smoothing = 0;
 	std::map<usize, Vector2<f64>> m_smoothed {};
@@ -134,6 +146,7 @@ public:
 		if (info.is_touchpad()) {
 			m_lift_grace_ms = config.touchpad_lift_grace_ms;
 			m_position_smoothing = config.touchpad_position_smoothing;
+			m_multi_finger_motion_scale = config.touchpad_multi_finger_motion_scale;
 		}
 
 		const f64 diag = std::hypot(config.width, config.height);
@@ -179,6 +192,7 @@ public:
 			this->lift_all();
 			m_smoothed.clear();
 			m_motion.clear();
+			m_mscale.clear();
 		} else {
 			this->process(contacts);
 		}
@@ -217,6 +231,7 @@ public:
 		m_lift.clear();
 		m_smoothed.clear();
 		m_motion.clear();
+		m_mscale.clear();
 	}
 
 	/*!
@@ -359,10 +374,12 @@ private:
 			contacts::Contact<f64> smoothed = contact;
 			if (!lift) {
 				smoothed.mean = this->smooth(index, contact.mean);
+				smoothed.mean = this->scale_motion(index, smoothed.mean);
 				this->record_motion(index, smoothed);
 			} else {
 				m_smoothed.erase(index);
 				m_motion.erase(index);
+				m_mscale.erase(index);
 			}
 
 			if (!lift)
@@ -384,6 +401,7 @@ private:
 			this->lift_multitouch(index);
 			m_smoothed.erase(index);
 			m_motion.erase(index);
+			m_mscale.erase(index);
 		}
 
 		// Contacts held by the lift grace period: continue them along their last
@@ -453,6 +471,34 @@ private:
 
 		it->second += m_position_smoothing * (mean - it->second);
 		return it->second;
+	}
+
+	/*!
+	 * Scales a contact's motion while two or more fingers are down. The scaled
+	 * motion is accumulated into a per-contact offset, so the reported position
+	 * is continuous across changes of the finger count and the offset simply
+	 * persists until the contact lifts.
+	 */
+	Vector2<f64> scale_motion(const usize index, const Vector2<f64> &mean)
+	{
+		auto it = m_mscale.find(index);
+		if (it == m_mscale.end()) {
+			m_mscale[index] = MotionScale {mean, Vector2<f64>::Zero()};
+			return mean;
+		}
+
+		MotionScale &m = it->second;
+		const Vector2<f64> delta = mean - m.last;
+		m.last = mean;
+
+		if (m_current.size() >= 2 && m_multi_finger_motion_scale > 0 &&
+		    m_multi_finger_motion_scale < 1)
+			m.offset += delta * (m_multi_finger_motion_scale - 1);
+
+		Vector2<f64> out = mean + m.offset;
+		out.x() = std::clamp(out.x(), 0.0, 1.0);
+		out.y() = std::clamp(out.y(), 0.0, 1.0);
+		return out;
 	}
 
 	/*!

@@ -36,6 +36,7 @@ public:
 	f64 touchpad_overshoot = 0.5;
 	f64 touchpad_lift_grace_ms = 0;
 	f64 touchpad_position_smoothing = 0;
+	f64 touchpad_multi_finger_motion_scale = 1.0;
 
 	// [Contacts]
 	std::string contacts_neutral = "mode";
