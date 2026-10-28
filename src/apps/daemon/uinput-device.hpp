@@ -135,7 +135,8 @@ public:
 	 * @param[in] max The maximal value of the axis.
 	 * @param[in] res The resolution of the axis, for converting virtual to physical units.
 	 */
-	void set_absinfo(const u16 code, const i32 min, const i32 max, const i32 res) const
+	void set_absinfo(const u16 code, const i32 min, const i32 max, const i32 res,
+			 const i32 fuzz = 0) const
 	{
 		struct uinput_abs_setup abs {};
 
@@ -143,6 +144,7 @@ public:
 		abs.absinfo.minimum = min;
 		abs.absinfo.maximum = max;
 		abs.absinfo.resolution = res;
+		abs.absinfo.fuzz = fuzz;
 
 		syscalls::ioctl(m_fd, UI_ABS_SETUP, &abs);
 	}

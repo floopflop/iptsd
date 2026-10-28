@@ -156,15 +156,31 @@ public:
 		const i32 res_y = casts::to<i32>(std::round(MAX_Y / (config.height * 10)));
 		const i32 res_d = casts::to<i32>(std::round(DIAGONAL / (diag * 10)));
 
+		/*
+		 * libinput keeps its jitter hysteresis (a small positional deadband) switched off
+		 * on a fresh touchpad device until it happens to observe a one-finger wobble, and
+		 * forgets that every time the device is recreated (i.e. every iptsd restart, so
+		 * every resume from suspend). A nonzero fuzz on the position axes makes libinput
+		 * enable the hysteresis from the first event, using the fuzz as its margin.
+		 * libinput's udev callout zeroes the kernel fuzz again, so the kernel does not
+		 * filter the data a second time. 0.25 mm matches libinput's own default margin.
+		 */
+		i32 fuzz_x = 0;
+		i32 fuzz_y = 0;
+		if (info.is_touchpad() && config.touchpad_hysteresis_mm > 0) {
+			fuzz_x = casts::to<i32>(std::round(res_x * config.touchpad_hysteresis_mm));
+			fuzz_y = casts::to<i32>(std::round(res_y * config.touchpad_hysteresis_mm));
+		}
+
 		m_uinput->set_absinfo(ABS_MT_SLOT, 0, MAX_CONTACTS, 0);
 		m_uinput->set_absinfo(ABS_MT_TRACKING_ID, 0, MAX_CONTACTS, 0);
-		m_uinput->set_absinfo(ABS_MT_POSITION_X, 0, MAX_X, res_x);
-		m_uinput->set_absinfo(ABS_MT_POSITION_Y, 0, MAX_Y, res_y);
+		m_uinput->set_absinfo(ABS_MT_POSITION_X, 0, MAX_X, res_x, fuzz_x);
+		m_uinput->set_absinfo(ABS_MT_POSITION_Y, 0, MAX_Y, res_y, fuzz_y);
 		m_uinput->set_absinfo(ABS_MT_ORIENTATION, 0, 180, 0);
 		m_uinput->set_absinfo(ABS_MT_TOUCH_MAJOR, 0, DIAGONAL, res_d);
 		m_uinput->set_absinfo(ABS_MT_TOUCH_MINOR, 0, DIAGONAL, res_d);
-		m_uinput->set_absinfo(ABS_X, 0, MAX_X, res_x);
-		m_uinput->set_absinfo(ABS_Y, 0, MAX_Y, res_y);
+		m_uinput->set_absinfo(ABS_X, 0, MAX_X, res_x, fuzz_x);
+		m_uinput->set_absinfo(ABS_Y, 0, MAX_Y, res_y, fuzz_y);
 
 		m_uinput->create();
 	}

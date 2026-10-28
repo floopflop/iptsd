@@ -163,6 +163,7 @@ private:
 		this->get(ini, "Touchpad", "LiftGraceMs", m_config.touchpad_lift_grace_ms);
 		this->get(ini, "Touchpad", "PositionSmoothing", m_config.touchpad_position_smoothing);
 		this->get(ini, "Touchpad", "MultiFingerMotionScale", m_config.touchpad_multi_finger_motion_scale);
+		this->get(ini, "Touchpad", "HysteresisMm", m_config.touchpad_hysteresis_mm);
 
 		this->get(ini, "Contacts", "Neutral", m_config.contacts_neutral);
 		this->get(ini, "Contacts", "NeutralValue", m_config.contacts_neutral_value);
