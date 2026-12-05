@@ -9,6 +9,7 @@
 #include <common/types.hpp>
 #include <contacts/contact.hpp>
 #include <core/generic/config.hpp>
+#include <core/generic/contact-filter.hpp>
 #include <core/generic/device.hpp>
 #include <ipts/samples/button.hpp>
 
@@ -92,6 +93,15 @@ private:
 	f64 m_position_smoothing = 0;
 	std::map<usize, Vector2<f64>> m_smoothed {};
 
+	// Motion conditioning per contact (adaptive low-pass, settling after touch-down,
+	// no motion from a breaking contact, coasting for flicks only). When it is
+	// configured it replaces the exponential smoothing above, and the velocity a held
+	// contact continues with comes from it. It works in millimetres.
+	core::ContactFilterConfig m_filter_config {};
+	std::map<usize, core::ContactFilter> m_filters {};
+	f64 m_width_mm = 1;
+	f64 m_height_mm = 1;
+
 	// Last emitted sample per contact index, used to keep a contact that is being
 	// held by the lift grace period moving at its last velocity instead of freezing.
 	// A frozen tail reads as "fingers stopped" to libinput and kills flick momentum.
@@ -149,6 +159,14 @@ public:
 			m_position_smoothing = config.touchpad_position_smoothing;
 			m_multi_finger_motion_scale = config.touchpad_multi_finger_motion_scale;
 			m_two_finger_motion_scale = config.touchpad_two_finger_motion_scale;
+
+			// The conditioning thinks in millimetres: without the size of the
+			// touchpad (width and height are centimetres) it stays off.
+			if (config.width > 0 && config.height > 0) {
+				m_filter_config = config.contact_filter();
+				m_width_mm = config.width * 10;
+				m_height_mm = config.height * 10;
+			}
 		}
 
 		const f64 diag = std::hypot(config.width, config.height);
@@ -209,6 +227,7 @@ public:
 		if (this->is_blocked(contacts)) {
 			this->lift_all();
 			m_smoothed.clear();
+			m_filters.clear();
 			m_motion.clear();
 			m_mscale.clear();
 		} else {
@@ -248,6 +267,7 @@ public:
 		m_last.clear();
 		m_lift.clear();
 		m_smoothed.clear();
+		m_filters.clear();
 		m_motion.clear();
 		m_mscale.clear();
 	}
@@ -391,11 +411,16 @@ private:
 
 			contacts::Contact<f64> smoothed = contact;
 			if (!lift) {
-				smoothed.mean = this->smooth(index, contact.mean);
+				if (m_filter_config.enabled())
+					smoothed.mean = this->condition(index, contact);
+				else
+					smoothed.mean = this->smooth(index, contact.mean);
+
 				smoothed.mean = this->scale_motion(index, smoothed.mean);
 				this->record_motion(index, smoothed);
 			} else {
 				m_smoothed.erase(index);
+				m_filters.erase(index);
 				m_motion.erase(index);
 				m_mscale.erase(index);
 			}
@@ -418,6 +443,7 @@ private:
 		for (const usize &index : m_lift) {
 			this->lift_multitouch(index);
 			m_smoothed.erase(index);
+			m_filters.erase(index);
 			m_motion.erase(index);
 			m_mscale.erase(index);
 		}
@@ -492,6 +518,42 @@ private:
 	}
 
 	/*!
+	 * Runs a contact through its motion conditioning (see core::ContactFilter),
+	 * which works in millimetres on the unscaled position.
+	 */
+	Vector2<f64> condition(const usize index, const contacts::Contact<f64> &contact)
+	{
+		auto it = m_filters.find(index);
+		if (it == m_filters.end())
+			it = m_filters.emplace(index, core::ContactFilter {m_filter_config}).first;
+
+		const f64 t = std::chrono::duration<f64>(m_now.time_since_epoch()).count();
+		const Vector2<f64> mm {contact.mean.x() * m_width_mm, contact.mean.y() * m_height_mm};
+		const Vector2<f64> out = it->second.update(mm, contact.strength, t);
+
+		return Vector2<f64> {out.x() / m_width_mm, out.y() / m_height_mm};
+	}
+
+	/*!
+	 * The factor that scale_motion applies to motion with the current number of fingers.
+	 */
+	[[nodiscard]] f64 motion_scale() const
+	{
+		/*
+		 * Two fingers (scroll, pinch) and three or more (swipes) can be
+		 * scaled separately; the two-finger scale falls back to the
+		 * multi-finger one when unset.
+		 */
+		f64 scale = 1.0;
+		if (m_current.size() == 2)
+			scale = m_two_finger_motion_scale >= 0 ? m_two_finger_motion_scale : m_multi_finger_motion_scale;
+		else if (m_current.size() >= 3)
+			scale = m_multi_finger_motion_scale;
+
+		return (scale > 0 && scale < 1) ? scale : 1.0;
+	}
+
+	/*!
 	 * Scales a contact's motion while two or more fingers are down. The scaled
 	 * motion is accumulated into a per-contact offset, so the reported position
 	 * is continuous across changes of the finger count and the offset simply
@@ -509,19 +571,7 @@ private:
 		const Vector2<f64> delta = mean - m.last;
 		m.last = mean;
 
-		/*
-		 * Two fingers (scroll, pinch) and three or more (swipes) can be
-		 * scaled separately; the two-finger scale falls back to the
-		 * multi-finger one when unset.
-		 */
-		f64 scale = 1.0;
-		if (m_current.size() == 2)
-			scale = m_two_finger_motion_scale >= 0 ? m_two_finger_motion_scale : m_multi_finger_motion_scale;
-		else if (m_current.size() >= 3)
-			scale = m_multi_finger_motion_scale;
-
-		if (scale > 0 && scale < 1)
-			m.offset += delta * (scale - 1);
+		m.offset += delta * (this->motion_scale() - 1);
 
 		Vector2<f64> out = mean + m.offset;
 		out.x() = std::clamp(out.x(), 0.0, 1.0);
@@ -534,6 +584,24 @@ private:
 	 */
 	void record_motion(const usize index, const contacts::Contact<f64> &contact)
 	{
+		/*
+		 * With the motion conditioning, the velocity for a held contact is the one
+		 * the filter measured before the contact started to break, and it is zero
+		 * unless the contact was a flick. It refers to the unscaled position, the
+		 * reported one moves by the motion scale of the current gesture.
+		 */
+		const auto filter = m_filters.find(index);
+		if (filter != m_filters.cend()) {
+			const Vector2<f64> v = filter->second.coast_velocity() * this->motion_scale();
+
+			m_motion[index] = Motion {
+				contact,
+				Vector2<f64> {v.x() / m_width_mm, v.y() / m_height_mm},
+				m_now,
+			};
+			return;
+		}
+
 		auto it = m_motion.find(index);
 		if (it == m_motion.end()) {
 			m_motion[index] = Motion {contact, Vector2<f64>::Zero(), m_now};

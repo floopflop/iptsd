@@ -165,6 +165,14 @@ private:
 		this->get(ini, "Touchpad", "MultiFingerMotionScale", m_config.touchpad_multi_finger_motion_scale);
 		this->get(ini, "Touchpad", "TwoFingerMotionScale", m_config.touchpad_two_finger_motion_scale);
 		this->get(ini, "Touchpad", "HysteresisMm", m_config.touchpad_hysteresis_mm);
+		this->get(ini, "Touchpad", "FilterMinCutoff", m_config.touchpad_filter_min_cutoff);
+		this->get(ini, "Touchpad", "FilterBeta", m_config.touchpad_filter_beta);
+		this->get(ini, "Touchpad", "FilterDerivativeCutoff", m_config.touchpad_filter_derivative_cutoff);
+		this->get(ini, "Touchpad", "SettleMs", m_config.touchpad_settle_ms);
+		this->get(ini, "Touchpad", "SettleSpeed", m_config.touchpad_settle_speed);
+		this->get(ini, "Touchpad", "BreakDrop", m_config.touchpad_break_drop);
+		this->get(ini, "Touchpad", "BreakSpeed", m_config.touchpad_break_speed);
+		this->get(ini, "Touchpad", "CoastMinSpeed", m_config.touchpad_coast_min_speed);
 
 		this->get(ini, "Contacts", "Neutral", m_config.contacts_neutral);
 		this->get(ini, "Contacts", "NeutralValue", m_config.contacts_neutral_value);

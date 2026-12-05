@@ -3,6 +3,7 @@
 #ifndef IPTSD_CORE_GENERIC_CONFIG_HPP
 #define IPTSD_CORE_GENERIC_CONFIG_HPP
 
+#include "contact-filter.hpp"
 #include "errors.hpp"
 
 #include <common/error.hpp>
@@ -39,6 +40,14 @@ public:
 	f64 touchpad_multi_finger_motion_scale = 1.0;
 	f64 touchpad_two_finger_motion_scale = -1.0;	/* < 0: same as MultiFingerMotionScale */
 	f64 touchpad_hysteresis_mm = 0.25;
+	f64 touchpad_filter_min_cutoff = 0;	/* Hz; <= 0: no adaptive low-pass */
+	f64 touchpad_filter_beta = 0;		/* Hz per mm/s */
+	f64 touchpad_filter_derivative_cutoff = 5;	/* Hz */
+	f64 touchpad_settle_ms = 0;
+	f64 touchpad_settle_speed = 0;		/* mm/s */
+	f64 touchpad_break_drop = 0;		/* fraction of the signal */
+	f64 touchpad_break_speed = 0;		/* mm/s */
+	f64 touchpad_coast_min_speed = 0;	/* mm/s */
 
 	// [Contacts]
 	std::string contacts_neutral = "mode";
@@ -137,6 +146,27 @@ public:
 			this->contacts_orientation_thresh_min / 180,
 			this->contacts_orientation_thresh_max / 180,
 		};
+
+		return config;
+	}
+
+	/*!
+	 * Generates the configuration of the motion conditioning of touchpad contacts.
+	 *
+	 * @return A config object for @ref ContactFilter.
+	 */
+	[[nodiscard]] ContactFilterConfig contact_filter() const
+	{
+		ContactFilterConfig config {};
+
+		config.min_cutoff = this->touchpad_filter_min_cutoff;
+		config.beta = this->touchpad_filter_beta;
+		config.d_cutoff = this->touchpad_filter_derivative_cutoff;
+		config.settle_ms = this->touchpad_settle_ms;
+		config.settle_speed = this->touchpad_settle_speed;
+		config.break_drop = this->touchpad_break_drop;
+		config.break_speed = this->touchpad_break_speed;
+		config.coast_min_speed = this->touchpad_coast_min_speed;
 
 		return config;
 	}
