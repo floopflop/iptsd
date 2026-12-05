@@ -58,6 +58,13 @@ public:
 	 */
 	std::optional<bool> stable = std::nullopt;
 
+	/*
+	 * The signal of the contact: the sum of the heatmap above the neutral value over the
+	 * cells of its cluster. It grows while a finger is landing and collapses in the last
+	 * frames before it leaves, which the fitted size does not show.
+	 */
+	T strength = casts::to<T>(0);
+
 public:
 	static std::optional<Contact<T>> find_in_frame(const usize index,
 	                                               const std::vector<Contact<T>> &frame)

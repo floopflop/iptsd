@@ -236,6 +236,12 @@ public:
 				gsl::narrow_cast<T>(orientation),
 				m_config.normalize,
 			});
+
+			// min() and max() of the bounds are inclusive
+			const Vector2<Eigen::Index> extent = p.bounds.sizes() + one;
+			contacts.back().strength = m_img_neutral
+				.block(p.bounds.min().y(), p.bounds.min().x(), extent.y(), extent.x())
+				.sum();
 		}
 	}
 };
