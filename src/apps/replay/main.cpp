@@ -131,7 +131,11 @@ public:
 			f64 fx = c.mean.x(), fy = c.mean.y();
 			if (c.index && !c.stable.value_or(true)) {
 				fx = fy = -1;
-			} else if (c.index && m_filter_config.enabled()) {
+			} else if (c.index && !c.valid.value_or(true)) {
+				// The daemon does not report a rejected contact and forgets its filter.
+				m_filters.erase(*c.index);
+				fx = fy = -1;
+			} else if (c.index && m_info.is_touchpad() && m_filter_config.enabled()) {
 				auto it = m_filters.find(*c.index);
 				if (it == m_filters.end())
 					it = m_filters.emplace(*c.index, core::ContactFilter {m_filter_config}).first;

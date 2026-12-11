@@ -65,7 +65,7 @@ protected:
 		    !m_stylus->active() && !m_touch->enabled())
 			m_touch->enable();
 
-		m_touch->update(contacts);
+		m_touch->update(contacts, this->frame_time_ms());
 	}
 
 	void on_button(const ipts::samples::Button &button) override

@@ -39,6 +39,7 @@ public:
 	f64 touchpad_position_smoothing = 0;
 	f64 touchpad_multi_finger_motion_scale = 1.0;
 	f64 touchpad_two_finger_motion_scale = -1.0;	/* < 0: same as MultiFingerMotionScale */
+	f64 touchpad_motion_scale_max_size = 0;	/* cm: a longer touch is no finger of a gesture; 0: off */
 	f64 touchpad_hysteresis_mm = 0.25;
 	f64 touchpad_filter_min_cutoff = 0;	/* Hz; <= 0: no adaptive low-pass */
 	f64 touchpad_filter_beta = 0;		/* Hz per mm/s */

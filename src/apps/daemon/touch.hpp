@@ -16,6 +16,7 @@
 #include <gsl/gsl>
 
 #include <linux/input-event-codes.h>
+#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <chrono>
@@ -70,6 +71,13 @@ private:
 	// Everything that is told about the touches as a whole follows this set: BTN_TOUCH, the
 	// finger count in BTN_TOOL_*, the singletouch position and the motion scale.
 	std::set<usize> m_active {};
+
+	// The touches that count as fingers of a gesture for the motion scale: those of m_active
+	// that are not longer than m_motion_scale_max_size. libinput keeps a touch above its palm
+	// size out of every gesture, so one finger next to a resting thumb moves the pointer, and
+	// has to move it at full speed.
+	std::set<usize> m_gesture {};
+	f64 m_motion_scale_max_size = 0;
 
 	// The index of the contact that is emitted through the singletouch API.
 	usize m_single_index = 0;
@@ -166,6 +174,18 @@ public:
 			m_multi_finger_motion_scale = config.touchpad_multi_finger_motion_scale;
 			m_two_finger_motion_scale = config.touchpad_two_finger_motion_scale;
 
+			const f64 diagonal = std::hypot(config.width, config.height);
+			if (diagonal > 0)
+				m_motion_scale_max_size = config.touchpad_motion_scale_max_size / diagonal;
+
+			// motion_scale() only knows how to slow motion down.
+			for (const f64 scale : {m_multi_finger_motion_scale, m_two_finger_motion_scale}) {
+				if (scale == 0 || scale > 1)
+					spdlog::warn("A motion scale of {} is not used: only values above 0 "
+						     "and up to 1 scale the motion",
+						     scale);
+			}
+
 			// The conditioning thinks in millimetres: without the size of the
 			// touchpad (width and height are centimetres) it stays off.
 			if (config.width > 0 && config.height > 0) {
@@ -216,13 +236,18 @@ public:
 	 *
 	 * @param[in] contacts All currently active contacts.
 	 */
-	void update(const std::vector<contacts::Contact<f64>> &contacts)
+	void update(const std::vector<contacts::Contact<f64>> &contacts, const f64 frame_ms)
 	{
 		// If the touch device is disabled ignore all inputs.
 		if (!m_enabled)
 			return;
 
-		m_now = std::chrono::steady_clock::now();
+		// The time of the frame, not the time at which it happens to be processed: after a
+		// stall the frames arrive in a burst, and speeds measured across it would be absurd.
+		m_now = std::chrono::steady_clock::time_point {
+			std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+				std::chrono::duration<f64, std::milli> {frame_ms}),
+		};
 
 		// Find the inputs that need to be lifted
 		this->search_lifted(contacts);
@@ -233,6 +258,7 @@ public:
 		if (this->is_blocked(contacts)) {
 			this->lift_all();
 			m_active.clear();
+			m_gesture.clear();
 			m_smoothed.clear();
 			m_filters.clear();
 			m_motion.clear();
@@ -274,6 +300,7 @@ public:
 		m_last.clear();
 		m_lift.clear();
 		m_active.clear();
+		m_gesture.clear();
 		m_smoothed.clear();
 		m_filters.clear();
 		m_motion.clear();
@@ -347,7 +374,7 @@ private:
 	 */
 	void apply_lift_grace()
 	{
-		const auto now = std::chrono::steady_clock::now();
+		const auto now = m_now;
 
 		for (const usize &index : m_current)
 			m_last_seen[index] = now;
@@ -456,9 +483,24 @@ private:
 			if (it == m_motion.end())
 				continue;
 
+			/*
+			 * Only the fingers of a gesture coast, while there are two of them. What takes up their momentum is the
+			 * kinetic scrolling of the desktop; for the pointer there is no such thing,
+			 * and a finger that was lifted while it moved would carry the pointer on for
+			 * the grace period: 5 mm of finger travel after a flick at 90 mm/s.
+			 */
 			contacts::Contact<f64> held = it->second.contact;
-			const f64 dt = std::chrono::duration<f64>(m_now - it->second.time).count();
-			held.mean = it->second.contact.mean + it->second.velocity * std::clamp(dt, 0.0, 0.2);
+			if (m_gesture.size() >= 2) {
+				const f64 dt = std::chrono::duration<f64>(m_now - it->second.time).count();
+				held.mean += it->second.velocity * std::clamp(dt, 0.0, 0.2);
+			}
+
+			// Step by step: the contact stays where the coasting has put it. When the
+			// other finger of the gesture is lifted first, this one stops; it must not
+			// jump back to where it was last seen.
+			it->second.contact.mean = held.mean;
+			it->second.time = m_now;
+
 			this->emit_multitouch(held);
 
 			if (index == m_single_index)
@@ -508,16 +550,33 @@ private:
 			if (!contact.stable.value_or(true))
 				continue;
 
-			if (this->is_lifted(contact))
-				m_active.erase(contact.index.value());
+			const usize index = contact.index.value();
+
+			if (this->is_lifted(contact)) {
+				m_active.erase(index);
+				m_gesture.erase(index);
+				continue;
+			}
+
+			m_active.insert(index);
+
+			if (m_motion_scale_max_size > 0 && contact.size.maxCoeff() > m_motion_scale_max_size)
+				m_gesture.erase(index);
 			else
-				m_active.insert(contact.index.value());
+				m_gesture.insert(index);
 		}
 
 		// Contacts that are held by the lift grace period are in m_current and stay as they are.
 		for (auto it = m_active.begin(); it != m_active.end();) {
 			if (m_current.find(*it) == m_current.cend())
 				it = m_active.erase(it);
+			else
+				++it;
+		}
+
+		for (auto it = m_gesture.begin(); it != m_gesture.end();) {
+			if (m_active.find(*it) == m_active.cend())
+				it = m_gesture.erase(it);
 			else
 				++it;
 		}
@@ -594,9 +653,9 @@ private:
 		 * multi-finger one when unset.
 		 */
 		f64 scale = 1.0;
-		if (m_active.size() == 2)
+		if (m_gesture.size() == 2)
 			scale = m_two_finger_motion_scale >= 0 ? m_two_finger_motion_scale : m_multi_finger_motion_scale;
-		else if (m_active.size() >= 3)
+		else if (m_gesture.size() >= 3)
 			scale = m_multi_finger_motion_scale;
 
 		return (scale > 0 && scale < 1) ? scale : 1.0;
@@ -625,6 +684,16 @@ private:
 		Vector2<f64> out = mean + m.offset;
 		out.x() = std::clamp(out.x(), 0.0, 1.0);
 		out.y() = std::clamp(out.y(), 0.0, 1.0);
+
+		/*
+		 * At the edge the offset is cut back to what was reported. Kept as it was, the
+		 * finger would first have to make up the excess before the position moved again:
+		 * after a scroll, a finger that stayed down found a strip of the pad dead in both
+		 * directions (as wide as the offset, 0.55 of the scrolled distance at a scale of
+		 * 0.45).
+		 */
+		m.offset = out - mean;
+
 		return out;
 	}
 

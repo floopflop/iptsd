@@ -5,6 +5,7 @@
 
 #include "click-logic.hpp"
 #include "config.hpp"
+#include "frame-clock.hpp"
 #include "device.hpp"
 #include "dft.hpp"
 #include "errors.hpp"
@@ -93,6 +94,11 @@ protected:
 	DftStylus m_dft;
 
 	/*
+	 * When the frame that is being processed was measured.
+	 */
+	FrameClock m_frame_clock {};
+
+	/*
 	 * Haptic touchpads: the click thresholds for the situation on the pad, and what the
 	 * device last said about its button.
 	 */
@@ -140,6 +146,17 @@ public:
 	 */
 	void process(const gsl::span<u8> data)
 	{
+		using clock = std::chrono::steady_clock;
+
+		// The header of a report: its ID and the time on the device's own clock.
+		std::optional<u16> stamp = std::nullopt;
+		if (data.size() >= 3)
+			stamp = gsl::narrow_cast<u16>(data[1] | (data[2] << 8));
+
+		m_frame_clock.advance(
+			std::chrono::duration<f64, std::milli>(clock::now().time_since_epoch()).count(),
+			stamp);
+
 		this->on_data(data);
 	}
 
@@ -206,8 +223,7 @@ protected:
 	 */
 	virtual f64 frame_time_ms()
 	{
-		using clock = std::chrono::steady_clock;
-		return std::chrono::duration<f64, std::milli>(clock::now().time_since_epoch()).count();
+		return m_frame_clock.now();
 	}
 
 	/*!
