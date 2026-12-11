@@ -15,10 +15,13 @@
 
 #include <spdlog/spdlog.h>
 
+#include <gsl/gsl>
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
+#include <csignal>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -95,6 +98,10 @@ public:
 		info.type = m_ipts.type();
 		info.meta = m_ipts.metadata();
 
+		// Before the files are read: a change that comes in between is then applied twice
+		// instead of never.
+		m_config_stamp = ConfigLoader::last_change();
+
 		const ConfigLoader loader {info};
 		m_config = loader.config();
 		m_info = info;
@@ -144,17 +151,38 @@ public:
 	 */
 	void apply_click_force(const f64 force, const bool restore = false)
 	{
-		if (force <= 0)
+		if (force <= 0 || !m_info.is_touchpad())
 			return;
+
+		const f64 lo = 110 + 40 * ClickLogic::MIN_LEVEL;
+		const f64 hi = 110 + 40 * ClickLogic::MAX_LEVEL;
+
+		const f64 press = std::clamp(std::round(force), lo, hi);
+		const f64 release = press - 55;
+
+		/*
+		 * While the sender thread runs, everything goes through it. Sent from here, these
+		 * thresholds could be overtaken by older ones that are still waiting there, and when
+		 * ClickForce was just switched off nothing would correct that: the pad would be left
+		 * with whatever came last, which may be "no click".
+		 */
+		if (m_sender.joinable()) {
+			this->post_thresholds(ClickThresholds {
+				casts::to<u16>(press),
+				casts::to<u16>(release),
+				0,
+				0,
+			});
+
+			if (!restore)
+				spdlog::info("ClickForce: {} g{}", press,
+					     m_config.touchpad_click_adaptive ? ", adaptive" : ", fixed");
+
+			return;
+		}
 
 		try {
 			const std::lock_guard device {m_device_mutex};
-
-			const f64 lo = 110 + 40 * ClickLogic::MIN_LEVEL;
-			const f64 hi = 110 + 40 * ClickLogic::MAX_LEVEL;
-
-			const f64 press = std::clamp(std::round(force), lo, hi);
-			const f64 release = press - 55;
 
 			const bool sent =
 				m_ipts.set_click_thresholds(casts::to<u16>(press), casts::to<u16>(release));
@@ -176,10 +204,35 @@ public:
 		this->apply_click_force(m_config.touchpad_click_force);
 	}
 
+	/*!
+	 * Hands thresholds to the sender thread. Only the newest ones wait there.
+	 */
+	void post_thresholds(const ClickThresholds &thresholds)
+	{
+		{
+			const std::lock_guard lock {m_sender_mutex};
+			m_sender_pending = thresholds;
+		}
+
+		m_sender_cv.notify_one();
+	}
+
 	void start_sender()
 	{
 		m_sender_stop = false;
 		m_sender_pending.reset();
+
+		// The thread is not to take the signals that stop the program: the read that the main
+		// thread sits in only ends when the signal interrupts that thread.
+		sigset_t stop_signals {};
+		sigset_t old_signals {};
+		sigemptyset(&stop_signals);
+		sigaddset(&stop_signals, SIGTERM);
+		sigaddset(&stop_signals, SIGINT);
+		pthread_sigmask(SIG_BLOCK, &stop_signals, &old_signals);
+
+		const auto unblock =
+			gsl::finally([&] { pthread_sigmask(SIG_SETMASK, &old_signals, nullptr); });
 
 		m_sender = std::thread {[this] {
 			std::unique_lock lock {m_sender_mutex};
@@ -233,14 +286,8 @@ public:
 	{
 		const std::optional<ClickThresholds> thresholds = m_application->take_click_thresholds();
 
-		if (thresholds.has_value()) {
-			{
-				const std::lock_guard lock {m_sender_mutex};
-				m_sender_pending = thresholds;
-			}
-
-			m_sender_cv.notify_one();
-		}
+		if (thresholds.has_value())
+			this->post_thresholds(thresholds.value());
 
 		m_frames++;
 
@@ -321,7 +368,7 @@ public:
 	 */
 	void apply_haptic_intensity()
 	{
-		if (m_config.touchpad_haptic_intensity < 0)
+		if (m_config.touchpad_haptic_intensity < 0 || !m_info.is_touchpad())
 			return;
 
 		try {
@@ -364,10 +411,12 @@ public:
 		m_ipts.set_mode(ipts::Device::Mode::Multitouch);
 
 		// Haptic touchpads: click force and feedback strength from the configuration
-		m_config_stamp = ConfigLoader::last_change();
 		this->apply_click_force();
 		this->apply_haptic_intensity();
 		this->start_sender();
+
+		// Whatever ends this function, the sender thread does not outlive it.
+		const auto sender = gsl::finally([this] { this->stop_sender(); });
 
 		// Signal the application that the data flow has started.
 		m_application->on_start();

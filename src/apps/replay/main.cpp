@@ -98,9 +98,17 @@ public:
 	void on_click(const ipts::samples::Click &click,
 		      const std::optional<core::ClickThresholds> &thresholds) override
 	{
-		std::printf("{\"k\":%zu,\"force\":%d,\"btn\":%d,\"fw\":[%u,%u],\"key\":%u", m_frame - 1,
-			    click.force, click.pressed ? 1 : 0, click.press_threshold,
-			    click.release_threshold, m_click.key());
+		// The frame the click state belongs to; -1 before the first heatmap.
+		std::printf("{\"k\":%ld,\"force\":%d,\"btn\":%d,\"fw\":[%u,%u],\"key\":%u",
+			    static_cast<long>(m_frame) - 1, click.force, click.pressed ? 1 : 0,
+			    click.press_threshold, click.release_threshold, m_click.key());
+
+		// What the click logic was given: the fingers (index, mm) and the number of palms.
+		std::printf(",\"p\":%zu,\"n\":[", m_click_palms);
+		for (usize i = 0; i < m_click_fingers.size(); i++)
+			std::printf("%s[%zu,%.4f,%.4f]", i == 0 ? "" : ",", m_click_fingers[i].id,
+				    m_click_fingers[i].x, m_click_fingers[i].y);
+		std::printf("]");
 
 		if (thresholds.has_value())
 			std::printf(",\"s\":[%u,%u,%u,%u]", thresholds->press, thresholds->release,

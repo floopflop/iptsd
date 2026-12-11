@@ -74,36 +74,63 @@ public:
 	}
 
 	/*!
-	 * When the configuration files were last changed, as a number that only grows.
+	 * A number that changes when one of the configuration files changes.
 	 * Used to pick up settings that can be changed while the daemon runs.
 	 */
 	[[nodiscard]] static i64 last_change()
 	{
 		namespace fs = std::filesystem;
 
-		// The clock of the file system may count from a date in the future: start below everything.
-		i64 newest = std::numeric_limits<i64>::min();
-		std::error_code ec;
+		/*
+		 * Name, time and size of every file go into one number (FNV-1a). The newest time
+		 * alone would not do: a file that is written while another one carries a later time,
+		 * for example one that was installed before the clock was set, would change nothing.
+		 */
+		u64 signature = 14695981039346656037ULL;
+
+		const auto mix = [&](u64 value) {
+			for (int i = 0; i < 8; i++) {
+				signature ^= value & 0xFF;
+				signature *= 1099511628211ULL;
+				value >>= 8;
+			}
+		};
 
 		const auto look = [&](const fs::path &path) {
+			std::error_code ec;
+
 			const fs::file_time_type time = fs::last_write_time(path, ec);
+			if (ec)
+				return;
+
+			mix(std::hash<std::string> {}(path.string()));
+			mix(static_cast<u64>(time.time_since_epoch().count()));
+
+			const std::uintmax_t size = fs::file_size(path, ec);
 			if (!ec)
-				newest = std::max<i64>(newest, time.time_since_epoch().count());
+				mix(static_cast<u64>(size));
 		};
 
 		if (const char *config_file_path = std::getenv("IPTSD_CONFIG_FILE")) {
 			look(config_file_path);
-			return newest;
+			return static_cast<i64>(signature);
 		}
 
 		look(common::buildopts::ConfigFile);
 		look(common::buildopts::ConfigDir);
 
+		// In the order of the names, as they are loaded.
+		std::set<fs::path> files {};
+		std::error_code ec;
+
 		for (fs::directory_iterator it {common::buildopts::ConfigDir, ec}, end; !ec && it != end;
 		     it.increment(ec))
-			look(it->path());
+			files.insert(it->path());
 
-		return newest;
+		for (const fs::path &path : files)
+			look(path);
+
+		return static_cast<i64>(signature);
 	}
 
 private:
@@ -210,6 +237,9 @@ private:
 		this->get(ini, "Touchpad", "HapticIntensity", m_config.touchpad_haptic_intensity);
 		this->get(ini, "Touchpad", "ClickForce", m_config.touchpad_click_force);
 		this->get(ini, "Touchpad", "ClickAdaptive", m_config.touchpad_click_adaptive);
+		this->get(ini, "Touchpad", "ClickPalmSize", m_config.touchpad_click_palm_size);
+		this->get(ini, "Touchpad", "ClickPalmEdge", m_config.touchpad_click_palm_edge);
+		this->get(ini, "Touchpad", "ClickPalmEdgeSize", m_config.touchpad_click_palm_edge_size);
 
 		this->get(ini, "Contacts", "Neutral", m_config.contacts_neutral);
 		this->get(ini, "Contacts", "NeutralValue", m_config.contacts_neutral_value);

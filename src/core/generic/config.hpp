@@ -51,6 +51,9 @@ public:
 	f64 touchpad_haptic_intensity = -1;	/* < 0: the firmware's own */
 	f64 touchpad_click_force = 0;		/* grams for one finger; <= 0: the firmware's own */
 	bool touchpad_click_adaptive = true;	/* follow the situation on the pad, as Windows does */
+	f64 touchpad_click_palm_size = 2.5;	/* cm: a longer contact is a palm for the click */
+	f64 touchpad_click_palm_edge = 1.0;	/* cm from the left or right edge: there, a contact ... */
+	f64 touchpad_click_palm_edge_size = 1.7; /* ... longer than this (cm) is a palm for the click */
 
 	// [Contacts]
 	std::string contacts_neutral = "mode";

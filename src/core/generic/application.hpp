@@ -23,8 +23,10 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <chrono>
+#include <map>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -95,7 +97,17 @@ protected:
 	 * device last said about its button.
 	 */
 	ClickLogic m_click {};
+
+	struct ClickContact {
+		ClickFinger finger {};
+		bool palm = false;
+		f64 seen = 0;
+	};
+
+	// What the click logic is given: every contact on the pad, sorted into fingers and palms.
+	std::map<usize, ClickContact> m_click_contacts {};
 	std::vector<ClickFinger> m_click_fingers {};
+	usize m_click_palms = 0;
 	std::optional<ClickThresholds> m_click_pending = std::nullopt;
 	std::optional<ipts::samples::Click> m_click_state = std::nullopt;
 	f64 m_click_last_ms = 0;
@@ -331,6 +343,69 @@ private:
 	}
 
 	/*!
+	 * Sorts the contacts of the frame into fingers and palms for the click logic.
+	 *
+	 * This is not the verdict of the contact validator. That one rejects everything longer than
+	 * a fingertip, which is right for the pointer and wrong for the click: a thumb laid flat is
+	 * 1.8 to 2.3 cm long on the Surface Laptop 7 and has to click, and to hold a click while
+	 * another finger drags. Here a contact is a palm when it is longer than ClickPalmSize, or
+	 * longer than ClickPalmEdgeSize with its centre within ClickPalmEdge of the left or right
+	 * edge, where the heel of a typing hand comes in. Once a palm, it stays one until it
+	 * leaves. Everything else is a finger.
+	 *
+	 * A contact that the detection loses for a few frames is kept for LiftGraceMs with its
+	 * last position, as the daemon does for the touches it reports: a held click must not be
+	 * let go because a contact blinked.
+	 *
+	 * @param[in] now The time of the frame in milliseconds.
+	 */
+	void classify_click_contacts(const f64 now)
+	{
+		const f64 diagonal = std::hypot(m_config.width, m_config.height);
+
+		for (const contacts::Contact<f64> &contact : m_contacts) {
+			if (!contact.index.has_value())
+				continue;
+
+			const usize index = contact.index.value();
+
+			const f64 length = contact.size.maxCoeff() * diagonal;
+			const f64 x = contact.mean.x() * m_config.width;
+			const f64 side = std::min(x, m_config.width - x);
+
+			ClickContact &known = m_click_contacts[index];
+
+			if (length > m_config.touchpad_click_palm_size)
+				known.palm = true;
+
+			if (length > m_config.touchpad_click_palm_edge_size &&
+			    side < m_config.touchpad_click_palm_edge)
+				known.palm = true;
+
+			// centimeters to millimeters
+			known.finger = ClickFinger {index, x * 10, contact.mean.y() * m_config.height * 10};
+			known.seen = now;
+		}
+
+		m_click_fingers.clear();
+		m_click_palms = 0;
+
+		for (auto it = m_click_contacts.begin(); it != m_click_contacts.end();) {
+			if (it->second.seen != now && now - it->second.seen >= m_config.touchpad_lift_grace_ms) {
+				it = m_click_contacts.erase(it);
+				continue;
+			}
+
+			if (it->second.palm)
+				m_click_palms++;
+			else
+				m_click_fingers.push_back(it->second.finger);
+
+			++it;
+		}
+	}
+
+	/*!
 	 * The click state of a haptic touchpad: the force on the pad and whether the firmware
 	 * holds the button down. With ClickForce set, the thresholds for the firmware follow from
 	 * it and from the contacts.
@@ -347,28 +422,11 @@ private:
 		std::optional<ClickThresholds> thresholds = std::nullopt;
 
 		if (m_config.touchpad_click_force > 0) {
-			// The contacts are those of this frame: its heatmap comes before the click state.
-			usize palms = 0;
-			m_click_fingers.clear();
-
-			for (const contacts::Contact<f64> &contact : m_contacts) {
-				if (!contact.valid.value_or(true)) {
-					palms++;
-					continue;
-				}
-
-				if (!contact.index.has_value())
-					continue;
-
-				// centimeters to millimeters
-				m_click_fingers.push_back(ClickFinger {
-					contact.index.value(),
-					contact.mean.x() * m_config.width * 10,
-					contact.mean.y() * m_config.height * 10,
-				});
-			}
-
 			const f64 now = this->frame_time_ms();
+
+			// The contacts are those of this frame: its heatmap comes before the click state.
+			this->classify_click_contacts(now);
+
 			f64 dt = 0.008;
 
 			if (m_click_last_ms > 0)
@@ -376,7 +434,8 @@ private:
 
 			m_click_last_ms = now;
 
-			thresholds = m_click.update(m_click_fingers, palms, data.force, data.pressed, dt);
+			thresholds =
+				m_click.update(m_click_fingers, m_click_palms, data.force, data.pressed, dt);
 			if (thresholds.has_value())
 				m_click_pending = thresholds;
 		}
