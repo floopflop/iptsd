@@ -118,6 +118,13 @@ protected:
 	std::optional<ipts::samples::Click> m_click_state = std::nullopt;
 	f64 m_click_last_ms = 0;
 
+	/*
+	 * Set when the configuration changed in a way that needs another contact finder. A new
+	 * finder does not know the contacts of the old one, so it only takes over once nothing
+	 * touches the pad.
+	 */
+	bool m_finder_stale = false;
+
 public:
 	Application(const Config &config, const DeviceInfo &info)
 		: m_config {config},
@@ -176,6 +183,37 @@ public:
 	}
 
 	/*!
+	 * Applies a configuration that was loaded again while the application runs.
+	 *
+	 * Most of it holds from the next frame on, for the contacts that are on the pad as well.
+	 * What cannot change under a contact waits until nothing touches the pad, which is at
+	 * once if nothing does now: how contacts are found, and whatever the application that
+	 * extends this class holds back in @ref on_reconfigure until @ref on_pad_empty.
+	 * The stylus and the DFT settings are only read at the start.
+	 *
+	 * @param[in] config The new configuration.
+	 */
+	void reconfigure(const Config &config)
+	{
+		const bool click = config.touchpad_click_force != m_config.touchpad_click_force ||
+				   config.touchpad_click_adaptive != m_config.touchpad_click_adaptive;
+
+		if (!m_config.same_contacts(config))
+			m_finder_stale = true;
+
+		m_config = config;
+
+		// Only when it changed: this sends the thresholds again.
+		if (click)
+			this->configure_click(config);
+
+		this->on_reconfigure(config);
+
+		if (m_contacts.empty())
+			this->pad_empty();
+	}
+
+	/*!
 	 * The click thresholds that have to be sent to the device, if there are any.
 	 * They are handed out once.
 	 */
@@ -201,6 +239,19 @@ public:
 	 * For running application specific code after the runner has stopped.
 	 */
 	virtual void on_stop() {};
+
+	/*!
+	 * For applying a configuration that has changed while the application runs. m_config
+	 * already is the new one.
+	 */
+	virtual void on_reconfigure(const Config & /* config */) {};
+
+	/*!
+	 * Called after every frame without a contact, and when the configuration changes while
+	 * the last frame had none: the moment for the parts of a new configuration that cannot
+	 * change under a contact.
+	 */
+	virtual void on_pad_empty() {};
 
 protected:
 	/*!
@@ -295,6 +346,20 @@ private:
 
 		// Hand off the found contacts to the handler code.
 		this->on_touch(m_contacts);
+
+		if (m_contacts.empty())
+			this->pad_empty();
+	}
+
+	/*!
+	 * Nothing touches the pad: what a changed configuration left waiting is done now.
+	 */
+	void pad_empty()
+	{
+		if (std::exchange(m_finder_stale, false))
+			m_finder = contacts::Finder<f64> {m_config.contacts()};
+
+		this->on_pad_empty();
 	}
 
 	/*!

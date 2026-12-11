@@ -27,6 +27,10 @@ private:
 	// The stylus device.
 	std::optional<StylusDevice> m_stylus = std::nullopt;
 
+	// The configuration changed in a way that needs another touch device (see
+	// TouchDevice::same_device). It is made once nothing touches the pad.
+	bool m_touch_stale = false;
+
 public:
 	Daemon(const core::Config &config, const core::DeviceInfo &info)
 		: core::Application(config, info)
@@ -52,6 +56,28 @@ public:
 
 		if (!m_stylus.has_value())
 			spdlog::warn("Stylus is disabled!");
+	}
+
+	void on_reconfigure(const core::Config &config) override
+	{
+		if (!m_touch.has_value())
+			return;
+
+		m_touch->configure(config);
+		m_touch_stale = !m_touch->same_device(config);
+	}
+
+	void on_pad_empty() override
+	{
+		if (!std::exchange(m_touch_stale, false) || !m_touch.has_value())
+			return;
+
+		// The old device goes first: libinput then sees one touchpad leave and one arrive,
+		// as at every start of the daemon.
+		m_touch.reset();
+		m_touch.emplace(m_config, m_info);
+
+		spdlog::info("The touch device was made again for the changed configuration");
 	}
 
 protected:

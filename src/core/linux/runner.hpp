@@ -76,6 +76,9 @@ private:
 	bool m_echo_logged = false;
 	std::chrono::steady_clock::time_point m_last_frame {};
 
+	// Whether the frame that is being processed is the first one after a pause.
+	bool m_paused = false;
+
 	// Feature reports are a round trip to the device. The click thresholds change while the
 	// fingers move, so a thread of its own sends them: the frames do not have to wait.
 	std::mutex m_device_mutex {};
@@ -279,8 +282,23 @@ public:
 	}
 
 	/*!
+	 * Before every frame: after a pause, look whether the configuration files have changed.
+	 * A setting that was changed while nothing touched the pad then holds for the whole of
+	 * the next touch, its first frame included, and the parts of it that cannot change
+	 * under a contact do not have to wait for the end of that touch.
+	 */
+	void before_frame()
+	{
+		const auto now = std::chrono::steady_clock::now();
+		m_paused = now - std::exchange(m_last_frame, now) > 250ms;
+
+		if (m_paused)
+			this->check_settings();
+	}
+
+	/*!
 	 * After every frame: hand new click thresholds to the sender, and about once a second
-	 * look whether the configuration files have changed.
+	 * while frames come in look whether the configuration files have changed.
 	 */
 	void after_frame()
 	{
@@ -302,14 +320,15 @@ public:
 			}
 		}
 
-		// About once a second while frames come in, and at once after a pause: a setting that
-		// was changed while nothing touched the pad holds from the first touch on.
-		const auto now = std::chrono::steady_clock::now();
-		const bool paused = now - std::exchange(m_last_frame, now) > 250ms;
-
-		if (!paused && m_frames % 128 != 0)
+		// About once a second while frames come in. After a pause it was done before the frame.
+		if (m_paused || m_frames % 128 != 0)
 			return;
 
+		this->check_settings();
+	}
+
+	void check_settings()
+	{
 		const i64 stamp = ConfigLoader::last_change();
 		if (stamp == m_config_stamp)
 			return;
@@ -319,8 +338,10 @@ public:
 	}
 
 	/*!
-	 * The settings that can change while the daemon runs: ClickForce, ClickAdaptive and
-	 * HapticIntensity. Everything else in the configuration needs a restart.
+	 * The configuration files have changed: they are read again and applied while the daemon
+	 * runs. That covers the tuning of the touchpad and of the contact detection, and what is
+	 * sent to the device (ClickForce, ClickAdaptive, HapticIntensity). What decides which
+	 * devices exist (Disable, the stylus and DFT sections) still needs a restart.
 	 */
 	void reload_settings()
 	{
@@ -331,30 +352,50 @@ public:
 			const bool was_set = m_config.touchpad_click_force > 0;
 			const bool had_intensity = m_config.touchpad_haptic_intensity >= 0;
 
-			m_config.touchpad_click_force = fresh.touchpad_click_force;
-			m_config.touchpad_click_adaptive = fresh.touchpad_click_adaptive;
-			m_config.touchpad_haptic_intensity = fresh.touchpad_haptic_intensity;
+			const bool click = fresh.touchpad_click_force != m_config.touchpad_click_force ||
+					   fresh.touchpad_click_adaptive != m_config.touchpad_click_adaptive;
+			const bool intensity =
+				fresh.touchpad_haptic_intensity != m_config.touchpad_haptic_intensity;
 
-			m_application->configure_click(m_config);
+			m_config = fresh;
+			m_application->reconfigure(m_config);
 
-			// Switched off: back to what the firmware uses when it is left alone.
-			if (was_set && m_config.touchpad_click_force <= 0) {
-				this->apply_click_force(150, true);
-				spdlog::info("ClickForce is not set anymore: 150 g, the default of the firmware");
-			} else {
-				this->apply_click_force();
+			// "Settings changed: applied" is what sl7-settings looks for in this program.
+			spdlog::info("Settings changed: applied{}{}", click ? " (click)" : "",
+				     intensity ? " (feedback)" : "");
+
+			/*
+			 * The device is only told when what it is told has changed. Any other setting
+			 * can change during a click that is held (somebody drags a slider), and the plain
+			 * thresholds from here would let go of that click before the application has
+			 * sent the ones for what is on the pad.
+			 */
+			if (click) {
+				// Switched off: back to what the firmware uses when it is left alone.
+				if (was_set && m_config.touchpad_click_force <= 0) {
+					this->apply_click_force(150, true);
+					spdlog::info("ClickForce is not set anymore: 150 g, the default of the firmware");
+				} else if (m_paused || !m_config.touchpad_click_adaptive) {
+					this->apply_click_force();
+				} else {
+					// Frames are coming in: the application sends the adaptive
+					// thresholds for what is on the pad with the next one.
+					spdlog::info("ClickForce: {} g, adaptive", m_config.touchpad_click_force);
+				}
+
+				m_echo_logged = false;
+				m_frames = 0;
 			}
 
-			if (had_intensity && m_config.touchpad_haptic_intensity < 0) {
-				m_config.touchpad_haptic_intensity = 50;
-				this->apply_haptic_intensity();
-				m_config.touchpad_haptic_intensity = -1;
-			} else {
-				this->apply_haptic_intensity();
+			if (intensity) {
+				if (had_intensity && m_config.touchpad_haptic_intensity < 0) {
+					m_config.touchpad_haptic_intensity = 50;
+					this->apply_haptic_intensity();
+					m_config.touchpad_haptic_intensity = -1;
+				} else {
+					this->apply_haptic_intensity();
+				}
 			}
-
-			m_echo_logged = false;
-			m_frames = 0;
 		} catch (const std::exception &e) {
 			spdlog::warn("The changed configuration was not applied: {}", e.what());
 		}
@@ -437,6 +478,7 @@ public:
 				if (!m_ipts.is_touch_data(m_buffer))
 					continue;
 
+				this->before_frame();
 				m_application->process(data);
 				this->after_frame();
 			} catch (const common::Error<device::Error::EndOfData> & /* unused */) {

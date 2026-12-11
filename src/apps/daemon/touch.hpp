@@ -45,8 +45,12 @@ private:
 private:
 	std::shared_ptr<UinputDevice> m_uinput = std::make_shared<UinputDevice>();
 
-	// The daemon configuration.
+	// The daemon configuration. It can change while the device exists (configure()).
 	core::Config m_config;
+
+	// The configuration that the input device was made for: its resolution and its fuzz are
+	// read by libinput when the device appears and cannot be changed afterwards.
+	core::Config m_device_config;
 
 	// Information about the device that the daemon is reading from.
 	core::DeviceInfo m_info;
@@ -196,6 +200,7 @@ private:
 public:
 	TouchDevice(const core::Config &config, const core::DeviceInfo &info)
 		: m_config {config},
+		  m_device_config {config},
 		  m_info {info}
 	{
 		if (info.is_touchscreen())
@@ -221,12 +226,66 @@ public:
 
 			m_uinput->set_propbit(INPUT_PROP_POINTER);
 			m_uinput->set_propbit(INPUT_PROP_BUTTONPAD);
+		} else {
+			m_uinput->set_propbit(INPUT_PROP_DIRECT);
+		}
 
+		this->configure(config);
+
+		const f64 diag = std::hypot(config.width, config.height);
+
+		// Resolution for X / Y is expected to be units/mm.
+		const i32 res_x = casts::to<i32>(std::round(MAX_X / (config.width * 10)));
+		const i32 res_y = casts::to<i32>(std::round(MAX_Y / (config.height * 10)));
+		const i32 res_d = casts::to<i32>(std::round(DIAGONAL / (diag * 10)));
+
+		/*
+		 * libinput keeps its jitter hysteresis (a small positional deadband) switched off
+		 * on a fresh touchpad device until it happens to observe a one-finger wobble, and
+		 * forgets that every time the device is recreated (i.e. every iptsd restart, so
+		 * every resume from suspend). A nonzero fuzz on the position axes makes libinput
+		 * enable the hysteresis from the first event, using the fuzz as its margin.
+		 * libinput's udev callout zeroes the kernel fuzz again, so the kernel does not
+		 * filter the data a second time. 0.25 mm matches libinput's own default margin.
+		 */
+		i32 fuzz_x = 0;
+		i32 fuzz_y = 0;
+		if (info.is_touchpad() && config.touchpad_hysteresis_mm > 0) {
+			fuzz_x = casts::to<i32>(std::round(res_x * config.touchpad_hysteresis_mm));
+			fuzz_y = casts::to<i32>(std::round(res_y * config.touchpad_hysteresis_mm));
+		}
+
+		m_uinput->set_absinfo(ABS_MT_SLOT, 0, MAX_CONTACTS, 0);
+		m_uinput->set_absinfo(ABS_MT_TRACKING_ID, 0, MAX_CONTACTS, 0);
+		m_uinput->set_absinfo(ABS_MT_POSITION_X, 0, MAX_X, res_x, fuzz_x);
+		m_uinput->set_absinfo(ABS_MT_POSITION_Y, 0, MAX_Y, res_y, fuzz_y);
+		m_uinput->set_absinfo(ABS_MT_ORIENTATION, 0, 180, 0);
+		m_uinput->set_absinfo(ABS_MT_TOUCH_MAJOR, 0, DIAGONAL, res_d);
+		m_uinput->set_absinfo(ABS_MT_TOUCH_MINOR, 0, DIAGONAL, res_d);
+		m_uinput->set_absinfo(ABS_X, 0, MAX_X, res_x, fuzz_x);
+		m_uinput->set_absinfo(ABS_Y, 0, MAX_Y, res_y, fuzz_y);
+
+		m_uinput->create();
+	}
+
+	/*!
+	 * Takes from a configuration everything that can change while the device exists, which
+	 * is everything but the device itself (see @ref same_device). Contacts that are on the
+	 * pad stay where they are reported: the motion scales work on the motion of a frame, and
+	 * the filters keep what they know.
+	 *
+	 * @param[in] config The configuration to apply.
+	 */
+	void configure(const core::Config &config)
+	{
+		const core::DeviceInfo &info = m_info;
+
+		m_config = config;
+
+		if (info.is_touchpad()) {
 			m_overshoot = config.touchpad_overshoot;
 			m_disable_on_palm = config.touchpad_disable_on_palm;
 		} else {
-			m_uinput->set_propbit(INPUT_PROP_DIRECT);
-
 			m_overshoot = config.touchscreen_overshoot;
 			m_disable_on_palm = config.touchscreen_disable_on_palm;
 		}
@@ -264,40 +323,26 @@ public:
 			}
 		}
 
-		const f64 diag = std::hypot(config.width, config.height);
+		// The contacts that are on the pad keep their filters.
+		for (auto &[index, filter] : m_filters)
+			filter.configure(m_filter_config);
+	}
 
-		// Resolution for X / Y is expected to be units/mm.
-		const i32 res_x = casts::to<i32>(std::round(MAX_X / (config.width * 10)));
-		const i32 res_y = casts::to<i32>(std::round(MAX_Y / (config.height * 10)));
-		const i32 res_d = casts::to<i32>(std::round(DIAGONAL / (diag * 10)));
+	/*!
+	 * Whether the input device that exists is the one that a configuration asks for. If
+	 * not, the device has to be made again: the size of the pad and the fuzz (HysteresisMm)
+	 * are properties of the device.
+	 *
+	 * @param[in] config The configuration to compare with the one the device was made for.
+	 */
+	[[nodiscard]] bool same_device(const core::Config &config) const
+	{
+		const auto fuzz = [&](const core::Config &c) {
+			return m_info.is_touchpad() ? std::max(c.touchpad_hysteresis_mm, 0.0) : 0.0;
+		};
 
-		/*
-		 * libinput keeps its jitter hysteresis (a small positional deadband) switched off
-		 * on a fresh touchpad device until it happens to observe a one-finger wobble, and
-		 * forgets that every time the device is recreated (i.e. every iptsd restart, so
-		 * every resume from suspend). A nonzero fuzz on the position axes makes libinput
-		 * enable the hysteresis from the first event, using the fuzz as its margin.
-		 * libinput's udev callout zeroes the kernel fuzz again, so the kernel does not
-		 * filter the data a second time. 0.25 mm matches libinput's own default margin.
-		 */
-		i32 fuzz_x = 0;
-		i32 fuzz_y = 0;
-		if (info.is_touchpad() && config.touchpad_hysteresis_mm > 0) {
-			fuzz_x = casts::to<i32>(std::round(res_x * config.touchpad_hysteresis_mm));
-			fuzz_y = casts::to<i32>(std::round(res_y * config.touchpad_hysteresis_mm));
-		}
-
-		m_uinput->set_absinfo(ABS_MT_SLOT, 0, MAX_CONTACTS, 0);
-		m_uinput->set_absinfo(ABS_MT_TRACKING_ID, 0, MAX_CONTACTS, 0);
-		m_uinput->set_absinfo(ABS_MT_POSITION_X, 0, MAX_X, res_x, fuzz_x);
-		m_uinput->set_absinfo(ABS_MT_POSITION_Y, 0, MAX_Y, res_y, fuzz_y);
-		m_uinput->set_absinfo(ABS_MT_ORIENTATION, 0, 180, 0);
-		m_uinput->set_absinfo(ABS_MT_TOUCH_MAJOR, 0, DIAGONAL, res_d);
-		m_uinput->set_absinfo(ABS_MT_TOUCH_MINOR, 0, DIAGONAL, res_d);
-		m_uinput->set_absinfo(ABS_X, 0, MAX_X, res_x, fuzz_x);
-		m_uinput->set_absinfo(ABS_Y, 0, MAX_Y, res_y, fuzz_y);
-
-		m_uinput->create();
+		return config.width == m_device_config.width && config.height == m_device_config.height &&
+		       fuzz(config) == fuzz(m_device_config);
 	}
 
 	/*!

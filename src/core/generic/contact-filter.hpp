@@ -95,6 +95,15 @@ public:
 	ContactFilter(const ContactFilterConfig &config) : m_config {config} {};
 
 	/*!
+	 * Changes the parameters while the contact is on the pad. What the filter knows about
+	 * the contact stays, so the position it reports does not jump.
+	 */
+	void configure(const ContactFilterConfig &config)
+	{
+		m_config = config;
+	}
+
+	/*!
 	 * Processes one sample of the contact.
 	 *
 	 * @param[in] raw The detected position in millimetres.

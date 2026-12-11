@@ -182,6 +182,31 @@ public:
 
 		return config;
 	}
+
+	/*!
+	 * Whether another configuration makes the same contact finder as this one (see @ref contacts).
+	 */
+	[[nodiscard]] bool same_contacts(const Config &other) const
+	{
+		return this->width == other.width && this->height == other.height &&
+		       this->touchpad_lift_grace_ms == other.touchpad_lift_grace_ms &&
+		       this->contacts_neutral == other.contacts_neutral &&
+		       this->contacts_neutral_value == other.contacts_neutral_value &&
+		       this->contacts_activation_threshold == other.contacts_activation_threshold &&
+		       this->contacts_deactivation_threshold == other.contacts_deactivation_threshold &&
+		       this->contacts_size_thresh_min == other.contacts_size_thresh_min &&
+		       this->contacts_size_thresh_max == other.contacts_size_thresh_max &&
+		       this->contacts_position_thresh_min == other.contacts_position_thresh_min &&
+		       this->contacts_position_thresh_max == other.contacts_position_thresh_max &&
+		       this->contacts_orientation_thresh_min == other.contacts_orientation_thresh_min &&
+		       this->contacts_orientation_thresh_max == other.contacts_orientation_thresh_max &&
+		       this->contacts_size_min == other.contacts_size_min &&
+		       this->contacts_size_max == other.contacts_size_max &&
+		       this->contacts_aspect_min == other.contacts_aspect_min &&
+		       this->contacts_aspect_max == other.contacts_aspect_max &&
+		       this->contacts_peak_suppression_radius == other.contacts_peak_suppression_radius &&
+		       this->contacts_peak_suppression_factor == other.contacts_peak_suppression_factor;
+	}
 };
 
 } // namespace iptsd::core
