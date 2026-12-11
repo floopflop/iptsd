@@ -27,6 +27,7 @@
 #include <ipts/samples/touch.hpp>
 #include <exception>
 #include <filesystem>
+#include <optional>
 #include <vector>
 
 namespace iptsd::apps::replay {
@@ -90,6 +91,22 @@ public:
 	f64 frame_time_ms() override
 	{
 		return static_cast<f64>(m_raw_frame) * 8.0;
+	}
+
+	// Haptic touchpads: what the pad said about its button in this frame, the situation the
+	// click logic saw, and the thresholds it wants sent ("s": press, release, flag, palm).
+	void on_click(const ipts::samples::Click &click,
+		      const std::optional<core::ClickThresholds> &thresholds) override
+	{
+		std::printf("{\"k\":%zu,\"force\":%d,\"btn\":%d,\"fw\":[%u,%u],\"key\":%u", m_frame - 1,
+			    click.force, click.pressed ? 1 : 0, click.press_threshold,
+			    click.release_threshold, m_click.key());
+
+		if (thresholds.has_value())
+			std::printf(",\"s\":[%u,%u,%u,%u]", thresholds->press, thresholds->release,
+				    thresholds->gesture, thresholds->palm);
+
+		std::printf("}\n");
 	}
 
 	void on_touch(const std::vector<contacts::Contact<f64>> &contacts) override

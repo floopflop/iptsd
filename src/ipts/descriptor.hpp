@@ -61,6 +61,26 @@ public:
 	/*!
 	 * Whether the HID descriptor indicates that this device is a touchscreen.
 	 */
+	/*!
+	 * Tries to find the report that carries feedback from the host to the firmware.
+	 *
+	 * @return The HID report for host feedback, if the device has one.
+	 */
+	[[nodiscard]] std::optional<hid::Report> find_feedback_report() const
+	{
+		return m_hid_descriptor.find_report(protocol::descriptor::is_feedback);
+	}
+
+	/*!
+	 * Tries to find the report that sets the strength of a haptic touchpad's click feedback.
+	 *
+	 * @return The HID report containing the haptic intensity, if the device has one.
+	 */
+	[[nodiscard]] std::optional<hid::Report> find_haptic_intensity_report() const
+	{
+		return m_hid_descriptor.find_report(protocol::descriptor::is_haptic_intensity);
+	}
+
 	[[nodiscard]] bool is_touchscreen() const
 	{
 		return m_hid_descriptor.has_collection(protocol::descriptor::is_touchscreen);

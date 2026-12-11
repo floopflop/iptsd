@@ -3,6 +3,7 @@
 #ifndef IPTSD_CORE_GENERIC_APPLICATION_HPP
 #define IPTSD_CORE_GENERIC_APPLICATION_HPP
 
+#include "click-logic.hpp"
 #include "config.hpp"
 #include "device.hpp"
 #include "dft.hpp"
@@ -14,14 +15,18 @@
 #include <contacts/finder.hpp>
 #include <ipts/parser.hpp>
 #include <ipts/samples/button.hpp>
+#include <ipts/samples/click.hpp>
 #include <ipts/samples/dft.hpp>
 #include <ipts/samples/stylus.hpp>
 #include <ipts/samples/touch.hpp>
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <functional>
 #include <chrono>
+#include <optional>
+#include <utility>
 #include <vector>
 
 namespace iptsd::core {
@@ -85,6 +90,16 @@ protected:
 	 */
 	DftStylus m_dft;
 
+	/*
+	 * Haptic touchpads: the click thresholds for the situation on the pad, and what the
+	 * device last said about its button.
+	 */
+	ClickLogic m_click {};
+	std::vector<ClickFinger> m_click_fingers {};
+	std::optional<ClickThresholds> m_click_pending = std::nullopt;
+	std::optional<ipts::samples::Click> m_click_state = std::nullopt;
+	f64 m_click_last_ms = 0;
+
 public:
 	Application(const Config &config, const DeviceInfo &info)
 		: m_config {config},
@@ -99,6 +114,9 @@ public:
 		m_parser.on_stylus = [&](const auto &data) { this->process_stylus(data); };
 		m_parser.on_dft = [&](const auto &data) { this->process_dft(data); };
 		m_parser.on_button = [&](const auto &data) { this->process_button(data); };
+		m_parser.on_click = [&](const auto &data) { this->process_click(data); };
+
+		this->configure_click(config);
 	}
 
 	virtual ~Application() = default;
@@ -111,6 +129,38 @@ public:
 	void process(const gsl::span<u8> data)
 	{
 		this->on_data(data);
+	}
+
+	/*!
+	 * Applies the click settings of a configuration. They can change while the application runs.
+	 *
+	 * @param[in] config The configuration to take ClickForce and ClickAdaptive from.
+	 */
+	void configure_click(const Config &config)
+	{
+		m_config.touchpad_click_force = config.touchpad_click_force;
+		m_config.touchpad_click_adaptive = config.touchpad_click_adaptive;
+
+		// 110, 150 and 190 g for one finger are the three levels of the click logic.
+		m_click.configure((config.touchpad_click_force - 110.0) / 40.0,
+				  config.touchpad_click_adaptive);
+	}
+
+	/*!
+	 * The click thresholds that have to be sent to the device, if there are any.
+	 * They are handed out once.
+	 */
+	[[nodiscard]] std::optional<ClickThresholds> take_click_thresholds()
+	{
+		return std::exchange(m_click_pending, std::nullopt);
+	}
+
+	/*!
+	 * What the device last said about its button, if it says anything.
+	 */
+	[[nodiscard]] const std::optional<ipts::samples::Click> &click_state() const
+	{
+		return m_click_state;
 	}
 
 	/*!
@@ -157,6 +207,15 @@ protected:
 	 * For running application specific code that further processes button clicks.
 	 */
 	virtual void on_button(const ipts::samples::Button & /* unused */) {};
+
+	/*!
+	 * For running application specific code after the click state of a frame was looked at.
+	 *
+	 * @param[in] click What the device said about its button.
+	 * @param[in] thresholds The thresholds that this frame makes necessary to send, if any.
+	 */
+	virtual void on_click(const ipts::samples::Click & /* unused */,
+			      const std::optional<ClickThresholds> & /* unused */) {};
 
 private:
 	/*!
@@ -269,6 +328,60 @@ private:
 			return;
 
 		this->on_button(data);
+	}
+
+	/*!
+	 * The click state of a haptic touchpad: the force on the pad and whether the firmware
+	 * holds the button down. With ClickForce set, the thresholds for the firmware follow from
+	 * it and from the contacts.
+	 *
+	 * @param[in] data The data to process.
+	 */
+	void process_click(const ipts::samples::Click &data)
+	{
+		if (!m_info.is_touchpad())
+			return;
+
+		m_click_state = data;
+
+		std::optional<ClickThresholds> thresholds = std::nullopt;
+
+		if (m_config.touchpad_click_force > 0) {
+			// The contacts are those of this frame: its heatmap comes before the click state.
+			usize palms = 0;
+			m_click_fingers.clear();
+
+			for (const contacts::Contact<f64> &contact : m_contacts) {
+				if (!contact.valid.value_or(true)) {
+					palms++;
+					continue;
+				}
+
+				if (!contact.index.has_value())
+					continue;
+
+				// centimeters to millimeters
+				m_click_fingers.push_back(ClickFinger {
+					contact.index.value(),
+					contact.mean.x() * m_config.width * 10,
+					contact.mean.y() * m_config.height * 10,
+				});
+			}
+
+			const f64 now = this->frame_time_ms();
+			f64 dt = 0.008;
+
+			if (m_click_last_ms > 0)
+				dt = std::clamp((now - m_click_last_ms) / 1000.0, 0.004, 0.05);
+
+			m_click_last_ms = now;
+
+			thresholds = m_click.update(m_click_fingers, palms, data.force, data.pressed, dt);
+			if (thresholds.has_value())
+				m_click_pending = thresholds;
+		}
+
+		this->on_click(data, thresholds);
 	}
 
 	/*!

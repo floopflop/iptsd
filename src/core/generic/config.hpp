@@ -48,6 +48,9 @@ public:
 	f64 touchpad_break_drop = 0;		/* fraction of the signal */
 	f64 touchpad_break_speed = 0;		/* mm/s */
 	f64 touchpad_coast_min_speed = 0;	/* mm/s */
+	f64 touchpad_haptic_intensity = -1;	/* < 0: the firmware's own */
+	f64 touchpad_click_force = 0;		/* grams for one finger; <= 0: the firmware's own */
+	bool touchpad_click_adaptive = true;	/* follow the situation on the pad, as Windows does */
 
 	// [Contacts]
 	std::string contacts_neutral = "mode";

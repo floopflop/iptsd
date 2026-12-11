@@ -13,6 +13,7 @@
 #include "protocol/report.hpp"
 #include "protocol/stylus.hpp"
 #include "samples/button.hpp"
+#include "samples/click.hpp"
 #include "samples/dft.hpp"
 #include "samples/stylus.hpp"
 #include "samples/touch.hpp"
@@ -41,6 +42,9 @@ public:
 
 	// The callback that is invoked when a button sample was parsed.
 	std::function<void(const samples::Button &)> on_button;
+
+	//! The callback that is invoked when the click state of a haptic touchpad was parsed.
+	std::function<void(const samples::Click &)> on_click;
 
 	// The callback that is invoked when a metadata report was parsed.
 	std::function<void(const Metadata &)> on_metadata;
@@ -502,6 +506,15 @@ private:
 			return;
 
 		const bool pressed = bytes[0x1d] != 0;
+
+		if (this->on_click) {
+			samples::Click click {};
+			click.force = gsl::narrow_cast<i16>(bytes[0] | (bytes[1] << 8));
+			click.pressed = pressed;
+			click.press_threshold = gsl::narrow_cast<u16>(bytes[0x20] | (bytes[0x21] << 8));
+			click.release_threshold = gsl::narrow_cast<u16>(bytes[0x22] | (bytes[0x23] << 8));
+			this->on_click(click);
+		}
 
 		if (this->on_button) {
 			samples::Button button {};

@@ -13,6 +13,7 @@ namespace iptsd::ipts::protocol::descriptor {
 namespace hid = iptsd::hid;
 
 constexpr u16 USAGE_PAGE_DIGITIZER = 0x000D;
+constexpr u16 USAGE_PAGE_HAPTICS = 0x000E;
 constexpr u16 USAGE_PAGE_VENDOR = 0xFF00;
 
 constexpr u8 USAGE_TOUCHSCREEN = 0x04;
@@ -21,7 +22,9 @@ constexpr u8 USAGE_TOUCHPAD = 0x05;
 constexpr u8 USAGE_SCAN_TIME = 0x56;
 constexpr u8 USAGE_GESTURE_DATA = 0x61;
 constexpr u8 USAGE_SET_MODE = 0xC8;
+constexpr u8 USAGE_FEEDBACK = 0xC9;
 constexpr u8 USAGE_METADATA = 0x63;
+constexpr u8 USAGE_HAPTIC_INTENSITY = 0x23;
 
 /*!
  * Checks if a given report contains touch data.
@@ -58,6 +61,34 @@ inline bool is_metadata(const hid::Report &report)
 {
 	return report.type == hid::Report::Type::Feature &&
 	       report.has_usage(USAGE_PAGE_DIGITIZER, USAGE_METADATA);
+}
+
+/*!
+ * Checks if a given report carries feedback from the host to the firmware.
+ *
+ * On Windows the touch processor that runs on the host uses this report to tell the firmware
+ * things that only the host knows. A message starts with 0x8E and a command byte.
+ *
+ * @param[in] report The report to check.
+ * @return Whether the report matches the properties for a feedback report.
+ */
+inline bool is_feedback(const hid::Report &report)
+{
+	return report.type == hid::Report::Type::Feature &&
+	       report.has_usage(USAGE_PAGE_VENDOR, USAGE_FEEDBACK);
+}
+
+/*!
+ * Checks if a given report sets the strength of the feedback that a haptic touchpad plays by
+ * itself when its button is pressed and released.
+ *
+ * @param[in] report The report to check.
+ * @return Whether the report matches the properties for a haptic intensity report.
+ */
+inline bool is_haptic_intensity(const hid::Report &report)
+{
+	return report.type == hid::Report::Type::Feature &&
+	       report.has_usage(USAGE_PAGE_HAPTICS, USAGE_HAPTIC_INTENSITY);
 }
 
 /*!

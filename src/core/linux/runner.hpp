@@ -15,10 +15,16 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <condition_variable>
 #include <filesystem>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <thread>
+#include <utility>
 #include <type_traits>
 #include <vector>
 
@@ -57,6 +63,26 @@ private:
 	// The application that is being executed.
 	std::optional<App> m_application = std::nullopt;
 
+	// The configuration of the device, for the settings that are sent to it.
+	Config m_config {};
+
+	// What the configuration was loaded for, to load it again when its files change.
+	DeviceInfo m_info {};
+	i64 m_config_stamp = 0;
+	usize m_frames = 0;
+	bool m_echo_logged = false;
+	std::chrono::steady_clock::time_point m_last_frame {};
+
+	// Feature reports are a round trip to the device. The click thresholds change while the
+	// fingers move, so a thread of its own sends them: the frames do not have to wait.
+	std::mutex m_device_mutex {};
+	std::mutex m_sender_mutex {};
+	std::condition_variable m_sender_cv {};
+	std::optional<ClickThresholds> m_sender_pending = std::nullopt;
+	bool m_sender_stop = false;
+	bool m_sender_warned = false;
+	std::thread m_sender {};
+
 public:
 	template <class... Args>
 	explicit Runner(const std::filesystem::path &path, Args... args)
@@ -70,7 +96,9 @@ public:
 		info.meta = m_ipts.metadata();
 
 		const ConfigLoader loader {info};
-		m_application.emplace(loader.config(), info, std::move(args)...);
+		m_config = loader.config();
+		m_info = info;
+		m_application.emplace(m_config, info, std::move(args)...);
 
 		m_buffer.resize(m_ipts.buffer_size());
 
@@ -105,6 +133,213 @@ public:
 	}
 
 	/*!
+	 * Tells the firmware of a haptic touchpad how hard a click with one finger has to be
+	 * pressed, as configured by ClickForce: 110, 150 and 190 g with releases of 55, 95 and
+	 * 135 g are the levels of the Windows setting. This is what holds while nothing touches
+	 * the pad; with ClickAdaptive the application follows the situation from the first frame
+	 * on. Never fatal.
+	 *
+	 * @param[in] force The press threshold in grams. Zero or less: nothing is sent.
+	 * @param[in] restore Whether this puts back plain thresholds instead of applying the setting.
+	 */
+	void apply_click_force(const f64 force, const bool restore = false)
+	{
+		if (force <= 0)
+			return;
+
+		try {
+			const std::lock_guard device {m_device_mutex};
+
+			const f64 lo = 110 + 40 * ClickLogic::MIN_LEVEL;
+			const f64 hi = 110 + 40 * ClickLogic::MAX_LEVEL;
+
+			const f64 press = std::clamp(std::round(force), lo, hi);
+			const f64 release = press - 55;
+
+			const bool sent =
+				m_ipts.set_click_thresholds(casts::to<u16>(press), casts::to<u16>(release));
+
+			if (restore)
+				spdlog::debug("Click thresholds put back to {} g and {} g", press, release);
+			else if (sent)
+				spdlog::info("ClickForce: {} g{}", press,
+					     m_config.touchpad_click_adaptive ? ", adaptive" : ", fixed");
+			else
+				spdlog::warn("ClickForce is set, but the device has no feedback report");
+		} catch (const std::exception &e) {
+			spdlog::warn("ClickForce: {}", e.what());
+		}
+	}
+
+	void apply_click_force()
+	{
+		this->apply_click_force(m_config.touchpad_click_force);
+	}
+
+	void start_sender()
+	{
+		m_sender_stop = false;
+		m_sender_pending.reset();
+
+		m_sender = std::thread {[this] {
+			std::unique_lock lock {m_sender_mutex};
+
+			while (true) {
+				m_sender_cv.wait(lock, [this] {
+					return m_sender_stop || m_sender_pending.has_value();
+				});
+
+				if (m_sender_stop)
+					break;
+
+				// Only the newest thresholds matter.
+				const ClickThresholds t = m_sender_pending.value();
+				m_sender_pending.reset();
+
+				lock.unlock();
+
+				try {
+					const std::lock_guard device {m_device_mutex};
+					m_ipts.set_click_thresholds(t.press, t.release, t.gesture, t.palm);
+				} catch (const std::exception &e) {
+					if (!std::exchange(m_sender_warned, true))
+						spdlog::warn("Click thresholds: {}", e.what());
+				}
+
+				lock.lock();
+			}
+		}};
+	}
+
+	void stop_sender()
+	{
+		if (!m_sender.joinable())
+			return;
+
+		{
+			const std::lock_guard lock {m_sender_mutex};
+			m_sender_stop = true;
+		}
+
+		m_sender_cv.notify_one();
+		m_sender.join();
+	}
+
+	/*!
+	 * After every frame: hand new click thresholds to the sender, and about once a second
+	 * look whether the configuration files have changed.
+	 */
+	void after_frame()
+	{
+		const std::optional<ClickThresholds> thresholds = m_application->take_click_thresholds();
+
+		if (thresholds.has_value()) {
+			{
+				const std::lock_guard lock {m_sender_mutex};
+				m_sender_pending = thresholds;
+			}
+
+			m_sender_cv.notify_one();
+		}
+
+		m_frames++;
+
+		// A moment in: what the firmware itself says it is using.
+		if (!m_echo_logged && m_frames >= 32 && m_config.touchpad_click_force > 0) {
+			const std::optional<ipts::samples::Click> &click = m_application->click_state();
+
+			if (click.has_value() && click->press_threshold < 32766) {
+				spdlog::info("The firmware reports click thresholds of {} g (press) and {} g (release)",
+					     click->press_threshold, click->release_threshold);
+				m_echo_logged = true;
+			}
+		}
+
+		// About once a second while frames come in, and at once after a pause: a setting that
+		// was changed while nothing touched the pad holds from the first touch on.
+		const auto now = std::chrono::steady_clock::now();
+		const bool paused = now - std::exchange(m_last_frame, now) > 250ms;
+
+		if (!paused && m_frames % 128 != 0)
+			return;
+
+		const i64 stamp = ConfigLoader::last_change();
+		if (stamp == m_config_stamp)
+			return;
+
+		m_config_stamp = stamp;
+		this->reload_settings();
+	}
+
+	/*!
+	 * The settings that can change while the daemon runs: ClickForce, ClickAdaptive and
+	 * HapticIntensity. Everything else in the configuration needs a restart.
+	 */
+	void reload_settings()
+	{
+		try {
+			const ConfigLoader loader {m_info};
+			const Config fresh = loader.config();
+
+			const bool was_set = m_config.touchpad_click_force > 0;
+			const bool had_intensity = m_config.touchpad_haptic_intensity >= 0;
+
+			m_config.touchpad_click_force = fresh.touchpad_click_force;
+			m_config.touchpad_click_adaptive = fresh.touchpad_click_adaptive;
+			m_config.touchpad_haptic_intensity = fresh.touchpad_haptic_intensity;
+
+			m_application->configure_click(m_config);
+
+			// Switched off: back to what the firmware uses when it is left alone.
+			if (was_set && m_config.touchpad_click_force <= 0) {
+				this->apply_click_force(150, true);
+				spdlog::info("ClickForce is not set anymore: 150 g, the default of the firmware");
+			} else {
+				this->apply_click_force();
+			}
+
+			if (had_intensity && m_config.touchpad_haptic_intensity < 0) {
+				m_config.touchpad_haptic_intensity = 50;
+				this->apply_haptic_intensity();
+				m_config.touchpad_haptic_intensity = -1;
+			} else {
+				this->apply_haptic_intensity();
+			}
+
+			m_echo_logged = false;
+			m_frames = 0;
+		} catch (const std::exception &e) {
+			spdlog::warn("The changed configuration was not applied: {}", e.what());
+		}
+	}
+
+	/*!
+	 * Tells the firmware of a haptic touchpad how strong its click feedback should be, as
+	 * configured by HapticIntensity. The firmware forgets it when it resets, so this runs
+	 * every time the data flow is started. Never fatal: a touchpad with the firmware's own
+	 * feedback is better than none.
+	 */
+	void apply_haptic_intensity()
+	{
+		if (m_config.touchpad_haptic_intensity < 0)
+			return;
+
+		try {
+			const std::lock_guard device {m_device_mutex};
+
+			const u32 wanted = casts::to<u32>(std::round(m_config.touchpad_haptic_intensity));
+			const std::optional<u32> sent = m_ipts.set_haptic_intensity(wanted);
+
+			if (sent.has_value())
+				spdlog::info("HapticIntensity: {}", sent.value());
+			else
+				spdlog::warn("HapticIntensity is set, but the device has no such setting");
+		} catch (const std::exception &e) {
+			spdlog::warn("HapticIntensity: {}", e.what());
+		}
+	}
+
+	/*!
 	 * Stops the loop that reads from the device.
 	 *
 	 * This function is designed to be called from a signal handler (e.g. for Ctrl-C).
@@ -128,6 +363,12 @@ public:
 		// Enable multitouch mode
 		m_ipts.set_mode(ipts::Device::Mode::Multitouch);
 
+		// Haptic touchpads: click force and feedback strength from the configuration
+		m_config_stamp = ConfigLoader::last_change();
+		this->apply_click_force();
+		this->apply_haptic_intensity();
+		this->start_sender();
+
 		// Signal the application that the data flow has started.
 		m_application->on_start();
 
@@ -148,6 +389,7 @@ public:
 					continue;
 
 				m_application->process(data);
+				this->after_frame();
 			} catch (const common::Error<device::Error::EndOfData> & /* unused */) {
 				break;
 			} catch (const std::exception &e) {
@@ -163,6 +405,11 @@ public:
 			// Reset error count.
 			errors = 0;
 		}
+
+		this->stop_sender();
+
+		// The last thresholds may have been those of a moving finger, which block clicks.
+		this->apply_click_force(m_config.touchpad_click_force, true);
 
 		// Signal the application that the data flow has stopped.
 		m_application->on_stop();

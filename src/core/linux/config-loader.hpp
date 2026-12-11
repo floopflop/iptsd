@@ -17,6 +17,7 @@
 #include <spdlog/spdlog.h>
 
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <set>
 #include <string>
@@ -70,6 +71,39 @@ public:
 	[[nodiscard]] Config config() const
 	{
 		return m_config;
+	}
+
+	/*!
+	 * When the configuration files were last changed, as a number that only grows.
+	 * Used to pick up settings that can be changed while the daemon runs.
+	 */
+	[[nodiscard]] static i64 last_change()
+	{
+		namespace fs = std::filesystem;
+
+		// The clock of the file system may count from a date in the future: start below everything.
+		i64 newest = std::numeric_limits<i64>::min();
+		std::error_code ec;
+
+		const auto look = [&](const fs::path &path) {
+			const fs::file_time_type time = fs::last_write_time(path, ec);
+			if (!ec)
+				newest = std::max<i64>(newest, time.time_since_epoch().count());
+		};
+
+		if (const char *config_file_path = std::getenv("IPTSD_CONFIG_FILE")) {
+			look(config_file_path);
+			return newest;
+		}
+
+		look(common::buildopts::ConfigFile);
+		look(common::buildopts::ConfigDir);
+
+		for (fs::directory_iterator it {common::buildopts::ConfigDir, ec}, end; !ec && it != end;
+		     it.increment(ec))
+			look(it->path());
+
+		return newest;
 	}
 
 private:
@@ -173,6 +207,9 @@ private:
 		this->get(ini, "Touchpad", "BreakDrop", m_config.touchpad_break_drop);
 		this->get(ini, "Touchpad", "BreakSpeed", m_config.touchpad_break_speed);
 		this->get(ini, "Touchpad", "CoastMinSpeed", m_config.touchpad_coast_min_speed);
+		this->get(ini, "Touchpad", "HapticIntensity", m_config.touchpad_haptic_intensity);
+		this->get(ini, "Touchpad", "ClickForce", m_config.touchpad_click_force);
+		this->get(ini, "Touchpad", "ClickAdaptive", m_config.touchpad_click_adaptive);
 
 		this->get(ini, "Contacts", "Neutral", m_config.contacts_neutral);
 		this->get(ini, "Contacts", "NeutralValue", m_config.contacts_neutral_value);

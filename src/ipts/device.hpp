@@ -183,6 +183,85 @@ public:
 	}
 
 	/*!
+	 * Tells the firmware of a haptic touchpad how hard a press must be to count as a click.
+	 *
+	 * The firmware compares the force on the pad with two thresholds: the button goes down
+	 * above the press threshold and up again below the release threshold. It takes them
+	 * from the host through the feedback report, as the message
+	 *
+	 *   8E A8  press (u16, grams)  release (u16, grams)  gesture flag  palm state
+	 *
+	 * which is what the touch processor on Windows sends whenever its thresholds change
+	 * (one finger: 110/55, 150/95 or 190/135 g for the three levels of the Windows setting).
+	 *
+	 * @param[in] press The force in grams above which the button is pressed.
+	 * @param[in] release The force in grams below which the button is released.
+	 * @param[in] gesture Whether a two finger scroll is in progress.
+	 * @param[in] palm What the host knows about palms (0: none).
+	 * @return Whether the message was sent (false: the device has no feedback report).
+	 */
+	bool set_click_thresholds(const u16 press,
+				  const u16 release,
+				  const u8 gesture = 0,
+				  const u8 palm = 0) const
+	{
+		const std::optional<hid::Report> report = m_descriptor.find_feedback_report();
+		if (!report.has_value() || !report->report_id.has_value() || report->bytes() < 8)
+			return false;
+
+		std::vector<u8> buffer(report->bytes() + 1);
+		buffer[0] = report->report_id.value();
+		buffer[1] = 0x8E;
+		buffer[2] = 0xA8;
+		buffer[3] = gsl::narrow_cast<u8>(press & 0xFF);
+		buffer[4] = gsl::narrow_cast<u8>(press >> 8);
+		buffer[5] = gsl::narrow_cast<u8>(release & 0xFF);
+		buffer[6] = gsl::narrow_cast<u8>(release >> 8);
+		buffer[7] = gesture;
+		buffer[8] = palm;
+
+		m_hid->set_feature(buffer);
+
+		return true;
+	}
+
+	/*!
+	 * Sets the strength of the feedback that a haptic touchpad plays for a click.
+	 *
+	 * The firmware plays the feedback by itself. The value is limited to the range of the
+	 * report (zero turns the feedback off). There is no getter: the Surface Laptop 7 pad
+	 * answers a read of this report with its default, whatever was set.
+	 *
+	 * @param[in] intensity The new strength.
+	 * @return The value that was sent, or null if the device has no such setting.
+	 */
+	std::optional<u32> set_haptic_intensity(const u32 intensity) const
+	{
+		namespace desc = protocol::descriptor;
+
+		const std::optional<hid::Report> report = m_descriptor.find_haptic_intensity_report();
+		if (!report.has_value() || !report->report_id.has_value() || report->fields.empty())
+			return std::nullopt;
+
+		// The value must be the first thing in the report and fit into one byte.
+		const hid::Field &field = report->fields.front();
+		if (!field.has_usage(desc::USAGE_PAGE_HAPTICS, desc::USAGE_HAPTIC_INTENSITY) ||
+		    field.count != 1 || field.size == 0 || field.size > 8 ||
+		    field.logical_max < field.logical_min)
+			return std::nullopt;
+
+		const u32 value = std::clamp(intensity, field.logical_min, field.logical_max);
+
+		std::vector<u8> buffer(report->bytes() + 1);
+		buffer[0] = report->report_id.value();
+		buffer[1] = gsl::narrow<u8>(value);
+
+		m_hid->set_feature(buffer);
+
+		return value;
+	}
+
+	/*!
 	 * Checks whether a buffer contains IPTS touch data.
 	 *
 	 * @param[in] buffer The buffer that was read from the device.
