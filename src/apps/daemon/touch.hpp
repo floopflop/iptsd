@@ -65,6 +65,12 @@ private:
 	// The difference between m_last and m_current.
 	std::set<usize> m_lift {};
 
+	// The indices of the contacts that are reported as touches: accepted, on the pad and not
+	// lifted. m_current also holds the rejected ones (palms), which userspace never sees.
+	// Everything that is told about the touches as a whole follows this set: BTN_TOUCH, the
+	// finger count in BTN_TOOL_*, the singletouch position and the motion scale.
+	std::set<usize> m_active {};
+
 	// The index of the contact that is emitted through the singletouch API.
 	usize m_single_index = 0;
 
@@ -226,6 +232,7 @@ public:
 
 		if (this->is_blocked(contacts)) {
 			this->lift_all();
+			m_active.clear();
 			m_smoothed.clear();
 			m_filters.clear();
 			m_motion.clear();
@@ -266,6 +273,7 @@ public:
 		m_current.clear();
 		m_last.clear();
 		m_lift.clear();
+		m_active.clear();
 		m_smoothed.clear();
 		m_filters.clear();
 		m_motion.clear();
@@ -388,10 +396,8 @@ private:
 	 */
 	void process(const std::vector<contacts::Contact<f64>> &contacts)
 	{
-		bool reset_singletouch = true;
-
-		const f64 ox = m_overshoot / m_config.width;
-		const f64 oy = m_overshoot / m_config.height;
+		// Which contacts are touches in this frame; this also picks the singletouch contact.
+		this->update_active(contacts);
 
 		for (const contacts::Contact<f64> &contact : contacts) {
 			// Ignore contacts without an index
@@ -404,10 +410,7 @@ private:
 			if (!contact.stable.value_or(true))
 				continue;
 
-			// Check if the contact is too far outside of the screen.
-			bool lift = !contact.valid.value_or(true);
-			lift |= contact.mean.x() < -ox || contact.mean.x() > (ox + 1);
-			lift |= contact.mean.y() < -oy || contact.mean.y() > (oy + 1);
+			const bool lift = this->is_lifted(contact);
 
 			contacts::Contact<f64> smoothed = contact;
 			if (!lift) {
@@ -430,14 +433,9 @@ private:
 			else
 				this->lift_multitouch(index);
 
-			// If this is the selected singletouch contact, emit a singletouch event.
-			if (m_single_index != index)
-				continue;
-
-			if (!lift) {
+			// If this is the selected singletouch contact, emit its position.
+			if (m_single_index == index && !lift)
 				this->emit_singletouch(smoothed);
-				reset_singletouch = false;
-			}
 		}
 
 		for (const usize &index : m_lift) {
@@ -463,39 +461,90 @@ private:
 			held.mean = it->second.contact.mean + it->second.velocity * std::clamp(dt, 0.0, 0.2);
 			this->emit_multitouch(held);
 
-			if (index == m_single_index) {
+			if (index == m_single_index)
 				this->emit_singletouch(held);
-				reset_singletouch = false;
-			}
 		}
 
-		if (reset_singletouch && m_current.find(m_single_index) != m_current.cend()) {
-			// The singletouch contact is only being held by the lift grace
-			// period; keep its state instead of lifting it for one frame.
-			reset_singletouch = false;
+		this->emit_touch_state();
+	}
+
+	/*!
+	 * Whether a contact is not reported as a touch: it was rejected (a palm), or it is too far
+	 * outside of the screen.
+	 */
+	[[nodiscard]] bool is_lifted(const contacts::Contact<f64> &contact) const
+	{
+		const f64 ox = m_overshoot / m_config.width;
+		const f64 oy = m_overshoot / m_config.height;
+
+		bool lift = !contact.valid.value_or(true);
+		lift |= contact.mean.x() < -ox || contact.mean.x() > (ox + 1);
+		lift |= contact.mean.y() < -oy || contact.mean.y() > (oy + 1);
+
+		return lift;
+	}
+
+	/*!
+	 * Brings m_active up to the frame, before anything is emitted, so that every contact of
+	 * the frame sees the same number of touches.
+	 *
+	 * A rejected contact used to count as a finger and could keep the singletouch state to
+	 * itself. With a palm on the pad, libinput then got a finger count that was too high (one
+	 * finger moved the pointer at the two-finger scale, or was taken for a swipe), or no
+	 * BTN_TOUCH at all, which leaves every touch hovering: no pointer, no tap, no scroll.
+	 *
+	 * @param[in] contacts All currently active contacts.
+	 */
+	void update_active(const std::vector<contacts::Contact<f64>> &contacts)
+	{
+		for (const usize &index : m_lift)
+			m_active.erase(index);
+
+		for (const contacts::Contact<f64> &contact : contacts) {
+			if (!contact.index.has_value())
+				continue;
+
+			// An unstable contact is not emitted in this frame: it stays what it was.
+			if (!contact.stable.value_or(true))
+				continue;
+
+			if (this->is_lifted(contact))
+				m_active.erase(contact.index.value());
+			else
+				m_active.insert(contact.index.value());
 		}
 
-		if (reset_singletouch) {
-			this->lift_singletouch();
-
-			// Search for a new contact to emit as singletouch events.
-			for (const contacts::Contact<f64> &contact : contacts) {
-				// Ignore contacts without an index
-				if (!contact.index.has_value())
-					continue;
-
-				const usize index = contact.index.value();
-
-				if (index == m_single_index)
-					continue;
-
-				if (!contact.valid.value_or(true))
-					continue;
-
-				m_single_index = index;
-				return;
-			}
+		// Contacts that are held by the lift grace period are in m_current and stay as they are.
+		for (auto it = m_active.begin(); it != m_active.end();) {
+			if (m_current.find(*it) == m_current.cend())
+				it = m_active.erase(it);
+			else
+				++it;
 		}
+
+		// The singletouch events follow one touch. When it is gone the next one takes over in
+		// the same frame, without a BTN_TOUCH release in between.
+		if (m_active.find(m_single_index) == m_active.cend() && !m_active.empty())
+			m_single_index = *m_active.begin();
+	}
+
+	/*!
+	 * Tells whether anything touches the device, and on a touchpad how many fingers.
+	 */
+	void emit_touch_state() const
+	{
+		const usize count = m_active.size();
+
+		m_uinput->emit(EV_KEY, BTN_TOUCH, count > 0 ? 1 : 0);
+
+		if (!m_info.is_touchpad())
+			return;
+
+		m_uinput->emit(EV_KEY, BTN_TOOL_FINGER, count == 1 ? 1 : 0);
+		m_uinput->emit(EV_KEY, BTN_TOOL_DOUBLETAP, count == 2 ? 1 : 0);
+		m_uinput->emit(EV_KEY, BTN_TOOL_TRIPLETAP, count == 3 ? 1 : 0);
+		m_uinput->emit(EV_KEY, BTN_TOOL_QUADTAP, count == 4 ? 1 : 0);
+		m_uinput->emit(EV_KEY, BTN_TOOL_QUINTTAP, count >= 5 ? 1 : 0);
 	}
 
 	/*!
@@ -545,9 +594,9 @@ private:
 		 * multi-finger one when unset.
 		 */
 		f64 scale = 1.0;
-		if (m_current.size() == 2)
+		if (m_active.size() == 2)
 			scale = m_two_finger_motion_scale >= 0 ? m_two_finger_motion_scale : m_multi_finger_motion_scale;
-		else if (m_current.size() >= 3)
+		else if (m_active.size() >= 3)
 			scale = m_multi_finger_motion_scale;
 
 		return (scale > 0 && scale < 1) ? scale : 1.0;
@@ -662,51 +711,6 @@ private:
 	}
 
 	/*!
-	 * Selects a single contact and emits a linux singletouch event.
-	 *
-	 * @param[in] contacts All currently active contacts.
-	 */
-	void process_singletouch(const std::vector<contacts::Contact<f64>> &contacts)
-	{
-		const bool reset = m_lift.find(m_single_index) == m_lift.cend();
-
-		if (!reset) {
-			for (const contacts::Contact<f64> &contact : contacts) {
-				if (contact.index != m_single_index)
-					continue;
-
-				// If the contact should be lifted select a new one.
-				if (!m_enabled || !contact.valid.value_or(true))
-					break;
-
-				// Ignore unstable changes
-				if (!contact.stable.value_or(true))
-					return;
-
-				this->emit_singletouch(contact);
-				return;
-			}
-		}
-
-		this->lift_singletouch();
-
-		if (!m_enabled)
-			return;
-
-		// If this loop is reached the contact was lifted and a new one has to be found.
-		for (const contacts::Contact<f64> &contact : contacts) {
-			if (contact.index == m_single_index)
-				continue;
-
-			if (!contact.valid.value_or(true))
-				continue;
-
-			m_single_index = contact.index.value_or(0);
-			return;
-		}
-	}
-
-	/*!
 	 * Emits a lift event using the linux singletouch protocol.
 	 */
 	void lift_singletouch() const
@@ -724,7 +728,8 @@ private:
 	}
 
 	/*!
-	 * Emits a contact event using the linux singletouch protocol.
+	 * Emits the position of a contact using the linux singletouch protocol. Whether there is a
+	 * touch, and how many, is told once per frame by emit_touch_state().
 	 *
 	 * @param[in] contact The contact to emit.
 	 */
@@ -737,16 +742,6 @@ private:
 
 		const i32 x = casts::to<i32>(std::round(mean.x() * MAX_X));
 		const i32 y = casts::to<i32>(std::round(mean.y() * MAX_Y));
-
-		m_uinput->emit(EV_KEY, BTN_TOUCH, 1);
-
-		if (m_info.is_touchpad()) {
-			m_uinput->emit(EV_KEY, BTN_TOOL_FINGER, m_current.size() == 1 ? 1 : 0);
-			m_uinput->emit(EV_KEY, BTN_TOOL_DOUBLETAP, m_current.size() == 2 ? 1 : 0);
-			m_uinput->emit(EV_KEY, BTN_TOOL_TRIPLETAP, m_current.size() == 3 ? 1 : 0);
-			m_uinput->emit(EV_KEY, BTN_TOOL_QUADTAP, m_current.size() == 4 ? 1 : 0);
-			m_uinput->emit(EV_KEY, BTN_TOOL_QUINTTAP, m_current.size() >= 5 ? 1 : 0);
-		}
 
 		m_uinput->emit(EV_ABS, ABS_X, x);
 		m_uinput->emit(EV_ABS, ABS_Y, y);
