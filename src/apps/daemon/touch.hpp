@@ -79,10 +79,41 @@ private:
 	std::set<usize> m_gesture {};
 	f64 m_motion_scale_max_size = 0;
 
-	// Counts the gestures: it moves on whenever the number of gesture fingers changes, which
-	// is when libinput starts to look at a gesture afresh.
+	/*
+	 * How many fingers the current gesture has, for the scales and for the coasting. It
+	 * follows m_gesture up at once, and down only after m_gesture has been lower for
+	 * GESTURE_TAIL_MS. libinput keeps a scroll or a swipe for 100 ms after a finger has left
+	 * it before it decides what the rest is. Fingers do not leave a flick in the same frame,
+	 * and the ones that are left must not change their speed, or stop, while it is still
+	 * the same gesture.
+	 */
+	constexpr static f64 GESTURE_TAIL_MS = 100;
+	usize m_gesture_fingers = 0;
+	std::optional<std::chrono::steady_clock::time_point> m_gesture_drop = std::nullopt;
+
+	// Counts the gestures: it moves on whenever m_gesture_fingers changes.
 	usize m_gesture_generation = 0;
-	usize m_gesture_count = 0;
+
+	/*
+	 * A finger of a gesture that has gone is kept, and moved along with the others, for as
+	 * long as the gesture is in flight: another of its fingers is on the pad and at least
+	 * this fast (mm/s), for at most FLIGHT_MAX_MS after the finger went.
+	 *
+	 * libinput sends nothing while the number of fingers of a running scroll or swipe has
+	 * changed: it waits 100 ms to see what the gesture becomes ("Don't send events when
+	 * we're unsure in which mode we are", tp_gesture_post_events). The fingers of a flick
+	 * leave the pad one after the other, up to 80 ms apart in a recording of ordinary
+	 * three-finger swipes, the last ones still at 100 to 400 mm/s. With the first one
+	 * lifted after the grace period the swipe fell silent there and ended that much after
+	 * its last motion, which the desktop takes for a swipe that had stopped.
+	 */
+	constexpr static f64 FLIGHT_SPEED = 60;
+	constexpr static f64 FLIGHT_MAX_MS = 150;
+
+	// The motion that was reported in this frame for the fingers of the gesture that are on
+	// the pad, summed up, and how many they were.
+	Vector2<f64> m_group_step = Vector2<f64>::Zero();
+	usize m_group_count = 0;
 
 	// The start of a gesture, for two fingers and for three and more: how far a finger is
 	// reported to move (mm) before the motion scale applies to it, and at what scale until then.
@@ -114,12 +145,20 @@ private:
 		Vector2<f64> offset = Vector2<f64>::Zero();
 
 		// The gesture the contact is part of (see m_gesture_generation), where the contact
-		// was when it began, and whether it has moved far enough for libinput to have seen
-		// what the gesture is.
+		// was reported when it began, and whether it has been reported far enough from there
+		// for the gesture to be under way.
 		usize generation = 0;
 		Vector2<f64> origin = Vector2<f64>::Zero();
 		bool recognised = false;
+
+		// When the contact was last seen, and how fast the finger was then, in mm/s.
+		std::chrono::steady_clock::time_point time {};
+		f64 speed = 0;
 	};
+
+	// The start scale is for gestures that begin slowly: it applies in full up to this speed
+	// of the finger (mm/s).
+	constexpr static f64 START_SLOW = 20;
 	std::map<usize, MotionScale> m_mscale {};
 
 	// Exponential position smoothing factor in (0, 1]; 0 or 1 disables it.
@@ -142,6 +181,11 @@ private:
 		contacts::Contact<f64> contact;
 		Vector2<f64> velocity = Vector2<f64>::Zero();  // normalized units per second
 		std::chrono::steady_clock::time_point time;
+
+		// Set while the contact is held by the lift grace: whether it coasts, which is
+		// decided when it disappears.
+		bool held = false;
+		bool coasting = false;
 	};
 	std::map<usize, Motion> m_motion {};
 	std::chrono::steady_clock::time_point m_now {};
@@ -284,6 +328,8 @@ public:
 			this->lift_all();
 			m_active.clear();
 			m_gesture.clear();
+			m_gesture_fingers = 0;
+			m_gesture_drop.reset();
 			m_smoothed.clear();
 			m_filters.clear();
 			m_motion.clear();
@@ -326,6 +372,8 @@ public:
 		m_lift.clear();
 		m_active.clear();
 		m_gesture.clear();
+		m_gesture_fingers = 0;
+		m_gesture_drop.reset();
 		m_smoothed.clear();
 		m_filters.clear();
 		m_motion.clear();
@@ -407,15 +455,47 @@ private:
 		if (m_lift_grace_ms <= 0)
 			return;
 
-		for (auto it = m_lift.begin(); it != m_lift.end();) {
-			const auto seen = m_last_seen.find(*it);
-			const f64 elapsed =
-				seen == m_last_seen.cend()
-					? m_lift_grace_ms
-					: std::chrono::duration<f64, std::milli>(now - seen->second)
-						  .count();
+		const auto gone_for = [&](const usize index) {
+			const auto seen = m_last_seen.find(index);
+			if (seen == m_last_seen.cend())
+				return 2 * m_lift_grace_ms;
 
-			if (elapsed < m_lift_grace_ms) {
+			return std::chrono::duration<f64, std::milli>(now - seen->second).count();
+		};
+
+		/*
+		 * The fingers of a gesture are lifted together. They do not leave the pad in the
+		 * same frame, and lifted one by one the gesture fell silent with the first (see
+		 * FLIGHT_SPEED). So a finger of a gesture whose grace period has run out waits
+		 * while the gesture is in flight, and for the others that have gone since, for at
+		 * most FLIGHT_MAX_MS; it moves along with them meanwhile.
+		 */
+		bool others_held = false;
+		bool in_flight = false;
+
+		if (m_gesture_fingers >= 2) {
+			for (const usize &index : m_lift) {
+				if (m_gesture.find(index) != m_gesture.cend() && gone_for(index) < m_lift_grace_ms)
+					others_held = true;
+			}
+
+			// m_current holds the contacts of this frame here, the held ones are added below.
+			for (const usize &index : m_current) {
+				const auto scale = m_mscale.find(index);
+
+				if (m_gesture.find(index) != m_gesture.cend() && scale != m_mscale.cend() &&
+				    scale->second.speed >= FLIGHT_SPEED)
+					in_flight = true;
+			}
+		}
+
+		for (auto it = m_lift.begin(); it != m_lift.end();) {
+			const f64 elapsed = gone_for(*it);
+
+			const bool waits = (others_held || in_flight) && m_gesture.find(*it) != m_gesture.cend() &&
+					   elapsed < FLIGHT_MAX_MS;
+
+			if (elapsed < m_lift_grace_ms || waits) {
 				m_current.insert(*it);
 				it = m_lift.erase(it);
 			} else {
@@ -451,6 +531,9 @@ private:
 		// Which contacts are touches in this frame; this also picks the singletouch contact.
 		this->update_active(contacts);
 
+		m_group_step = Vector2<f64>::Zero();
+		m_group_count = 0;
+
 		for (const contacts::Contact<f64> &contact : contacts) {
 			// Ignore contacts without an index
 			if (!contact.index.has_value())
@@ -472,6 +555,16 @@ private:
 					smoothed.mean = this->smooth(index, contact.mean);
 
 				smoothed.mean = this->scale_motion(index, smoothed.mean);
+
+				// What this finger of the gesture was reported to move, for the ones that
+				// are held (not the frame in which it comes back from being held itself).
+				const auto before = m_motion.find(index);
+				if (before != m_motion.cend() && !before->second.held &&
+				    m_gesture.find(index) != m_gesture.cend()) {
+					m_group_step += smoothed.mean - before->second.contact.mean;
+					m_group_count++;
+				}
+
 				this->record_motion(index, smoothed);
 			} else {
 				m_smoothed.erase(index);
@@ -509,22 +602,40 @@ private:
 				continue;
 
 			/*
-			 * Only the fingers of a gesture coast, while there are two of them. What takes up their momentum is the
+			 * Only a finger that left a gesture coasts. What takes up its momentum is the
 			 * kinetic scrolling of the desktop; for the pointer there is no such thing,
 			 * and a finger that was lifted while it moved would carry the pointer on for
 			 * the grace period: 5 mm of finger travel after a flick at 90 mm/s.
+			 * Whether it coasts is decided when it disappears, and holds until it is
+			 * lifted: the other fingers of the gesture may be lifted before it.
 			 */
-			contacts::Contact<f64> held = it->second.contact;
-			if (m_gesture.size() >= 2) {
-				const f64 dt = std::chrono::duration<f64>(m_now - it->second.time).count();
-				held.mean += it->second.velocity * std::clamp(dt, 0.0, 0.2);
+			Motion &motion = it->second;
+
+			if (!motion.held) {
+				motion.held = true;
+				motion.coasting = m_gesture_fingers >= 2 && m_gesture.find(index) != m_gesture.cend();
 			}
 
-			// Step by step: the contact stays where the coasting has put it. When the
-			// other finger of the gesture is lifted first, this one stops; it must not
-			// jump back to where it was last seen.
-			it->second.contact.mean = held.mean;
-			it->second.time = m_now;
+			contacts::Contact<f64> held = motion.contact;
+			if (motion.coasting) {
+				const f64 dt = std::chrono::duration<f64>(m_now - motion.time).count();
+
+				if (m_group_count > 0) {
+					// With the fingers of the gesture that are still there, and from now on
+					// at their speed.
+					const Vector2<f64> step = m_group_step / casts::to<f64>(m_group_count);
+
+					held.mean += step;
+					if (dt > 0)
+						motion.velocity = step / dt;
+				} else {
+					held.mean += motion.velocity * std::clamp(dt, 0.0, 0.2);
+				}
+			}
+
+			// Step by step, so that the contact is where the coasting has put it.
+			motion.contact.mean = held.mean;
+			motion.time = m_now;
 
 			this->emit_multitouch(held);
 
@@ -606,8 +717,26 @@ private:
 				++it;
 		}
 
-		if (m_gesture.size() != m_gesture_count) {
-			m_gesture_count = m_gesture.size();
+		usize fingers = m_gesture_fingers;
+
+		if (m_gesture.size() >= m_gesture_fingers || m_gesture.empty()) {
+			fingers = m_gesture.size();
+			m_gesture_drop.reset();
+		} else {
+			if (!m_gesture_drop.has_value())
+				m_gesture_drop = m_now;
+
+			const f64 lower =
+				std::chrono::duration<f64, std::milli>(m_now - m_gesture_drop.value()).count();
+
+			if (lower >= GESTURE_TAIL_MS) {
+				fingers = m_gesture.size();
+				m_gesture_drop.reset();
+			}
+		}
+
+		if (fingers != m_gesture_fingers) {
+			m_gesture_fingers = fingers;
 			m_gesture_generation++;
 		}
 
@@ -683,9 +812,9 @@ private:
 		 * multi-finger one when unset.
 		 */
 		f64 scale = 1.0;
-		if (m_gesture.size() == 2)
+		if (m_gesture_fingers == 2)
 			scale = m_two_finger_motion_scale >= 0 ? m_two_finger_motion_scale : m_multi_finger_motion_scale;
-		else if (m_gesture.size() >= 3)
+		else if (m_gesture_fingers >= 3)
 			scale = m_multi_finger_motion_scale;
 
 		return (scale > 0 && scale < 1) ? scale : 1.0;
@@ -703,7 +832,7 @@ private:
 	 */
 	[[nodiscard]] f64 start_travel() const
 	{
-		const usize fingers = m_gesture.size();
+		const usize fingers = m_gesture_fingers;
 
 		if (fingers <= 2)
 			return m_two_finger_start_travel;
@@ -716,7 +845,7 @@ private:
 	 */
 	[[nodiscard]] f64 start_scale() const
 	{
-		const usize fingers = m_gesture.size();
+		const usize fingers = m_gesture_fingers;
 
 		if (fingers < 2)
 			return 1.0;
@@ -735,7 +864,7 @@ private:
 		auto it = m_mscale.find(index);
 		if (it == m_mscale.end()) {
 			m_mscale[index] = MotionScale {
-				mean, Vector2<f64>::Zero(), m_gesture_generation, mean, false,
+				mean, Vector2<f64>::Zero(), m_gesture_generation, mean, false, m_now,
 			};
 			return mean;
 		}
@@ -745,11 +874,18 @@ private:
 
 		if (m.generation != m_gesture_generation) {
 			m.generation = m_gesture_generation;
-			m.origin = m.last;
+			m.origin = m.last + m.offset;
 			m.recognised = false;
 		}
 
+		// The speed of the finger over this frame, in mm/s.
+		const f64 dt = std::chrono::duration<f64>(m_now - m.time).count();
+		const f64 speed =
+			dt > 0 ? Vector2<f64> {delta.x() * m_width_mm, delta.y() * m_height_mm}.norm() / dt : 0;
+
 		m.last = mean;
+		m.time = m_now;
+		m.speed = speed;
 
 		/*
 		 * The scale is for the gesture, not for its recognition. libinput decides what
@@ -760,21 +896,29 @@ private:
 		 * A swipe of three fingers has a second such distance behind libinput's: the
 		 * desktop only starts to follow it once the swipe has moved a little (GNOME Shell:
 		 * 16 units of unaccelerated motion, 1.5 mm on this scale).
-		 * So every contact moves at the start scale, 1 by default, until what has been
-		 * reported of it is past the start travel. One finger alone is never scaled.
+		 * So every contact moves at the start scale, 1 by default, until it has been
+		 * reported past the start travel. One finger alone is never scaled.
+		 *
+		 * That is for gestures that begin slowly. Fingers that are already fast are past
+		 * those distances within a frame or two at any scale, and those frames at another
+		 * scale than the ones that follow put a step into the speed at the start of every
+		 * flick: fast, then slower, then fast again. So the start scale holds up to
+		 * START_SLOW, and above it the reported speed stays what it was there until the
+		 * motion scale has caught up with it: a finger that gets faster is never reported
+		 * getting slower.
 		 */
-		const f64 start_scale = this->start_scale();
+		const f64 motion_scale = this->motion_scale();
+		f64 scale = motion_scale;
 
 		if (!m.recognised) {
-			const Vector2<f64> travel {
-				(mean.x() - m.origin.x()) * m_width_mm,
-				(mean.y() - m.origin.y()) * m_height_mm,
-			};
+			const f64 start_scale = this->start_scale();
 
-			m.recognised = travel.norm() * start_scale >= this->start_travel();
+			scale = start_scale;
+			if (speed > START_SLOW)
+				scale = std::clamp(start_scale * START_SLOW / speed,
+						   std::min(start_scale, motion_scale),
+						   std::max(start_scale, motion_scale));
 		}
-
-		const f64 scale = m.recognised ? this->motion_scale() : start_scale;
 
 		m.offset += delta * (scale - 1);
 
@@ -790,6 +934,15 @@ private:
 		 * 0.45).
 		 */
 		m.offset = out - mean;
+
+		if (!m.recognised) {
+			const Vector2<f64> travel {
+				(out.x() - m.origin.x()) * m_width_mm,
+				(out.y() - m.origin.y()) * m_height_mm,
+			};
+
+			m.recognised = travel.norm() >= this->start_travel();
+		}
 
 		return out;
 	}
@@ -832,6 +985,8 @@ private:
 		}
 		m.contact = contact;
 		m.time = m_now;
+		m.held = false;
+		m.coasting = false;
 	}
 
 	/*!
