@@ -79,6 +79,18 @@ private:
 	std::set<usize> m_gesture {};
 	f64 m_motion_scale_max_size = 0;
 
+	// Counts the gestures: it moves on whenever the number of gesture fingers changes, which
+	// is when libinput starts to look at a gesture afresh.
+	usize m_gesture_generation = 0;
+	usize m_gesture_count = 0;
+
+	// The start of a gesture, for two fingers and for three and more: how far a finger is
+	// reported to move (mm) before the motion scale applies to it, and at what scale until then.
+	f64 m_two_finger_start_travel = 2.0;
+	f64 m_two_finger_start_scale = 1.0;
+	f64 m_multi_finger_start_travel = 2.5;
+	f64 m_multi_finger_start_scale = 1.0;
+
 	// The index of the contact that is emitted through the singletouch API.
 	usize m_single_index = 0;
 
@@ -100,6 +112,13 @@ private:
 	struct MotionScale {
 		Vector2<f64> last;
 		Vector2<f64> offset = Vector2<f64>::Zero();
+
+		// The gesture the contact is part of (see m_gesture_generation), where the contact
+		// was when it began, and whether it has moved far enough for libinput to have seen
+		// what the gesture is.
+		usize generation = 0;
+		Vector2<f64> origin = Vector2<f64>::Zero();
+		bool recognised = false;
 	};
 	std::map<usize, MotionScale> m_mscale {};
 
@@ -177,6 +196,12 @@ public:
 			const f64 diagonal = std::hypot(config.width, config.height);
 			if (diagonal > 0)
 				m_motion_scale_max_size = config.touchpad_motion_scale_max_size / diagonal;
+
+			m_two_finger_start_travel = std::max(config.touchpad_two_finger_start_travel, 0.0);
+			m_multi_finger_start_travel = std::max(config.touchpad_multi_finger_start_travel, 0.0);
+			m_two_finger_start_scale = std::clamp(config.touchpad_two_finger_start_scale, 0.25, 4.0);
+			m_multi_finger_start_scale =
+				std::clamp(config.touchpad_multi_finger_start_scale, 0.25, 4.0);
 
 			// motion_scale() only knows how to slow motion down.
 			for (const f64 scale : {m_multi_finger_motion_scale, m_two_finger_motion_scale}) {
@@ -581,6 +606,11 @@ private:
 				++it;
 		}
 
+		if (m_gesture.size() != m_gesture_count) {
+			m_gesture_count = m_gesture.size();
+			m_gesture_generation++;
+		}
+
 		// The singletouch events follow one touch. When it is gone the next one takes over in
 		// the same frame, without a BTN_TOUCH release in between.
 		if (m_active.find(m_single_index) == m_active.cend() && !m_active.empty())
@@ -662,6 +692,39 @@ private:
 	}
 
 	/*!
+	 * How far a finger of the current gesture has to be reported to move, in millimetres,
+	 * before the motion scale applies to it.
+	 *
+	 * The defaults follow libinput (min_move in tp_gesture_detect_motion_gestures,
+	 * evdev-mt-touchpad-gestures.c, 1.32): 1.5 mm for two fingers, 2.0 mm for three and 0.5 mm
+	 * more for every further finger, each plus half a millimetre for the hysteresis and for
+	 * rounding. MultiFingerStartTravel has to be larger where the desktop wants a swipe to
+	 * move before it follows it.
+	 */
+	[[nodiscard]] f64 start_travel() const
+	{
+		const usize fingers = m_gesture.size();
+
+		if (fingers <= 2)
+			return m_two_finger_start_travel;
+
+		return m_multi_finger_start_travel + 0.5 * casts::to<f64>(std::min<usize>(fingers, 5) - 3);
+	}
+
+	/*!
+	 * The scale of the fingers of the current gesture until they are past start_travel().
+	 */
+	[[nodiscard]] f64 start_scale() const
+	{
+		const usize fingers = m_gesture.size();
+
+		if (fingers < 2)
+			return 1.0;
+
+		return fingers == 2 ? m_two_finger_start_scale : m_multi_finger_start_scale;
+	}
+
+	/*!
 	 * Scales a contact's motion while two or more fingers are down. The scaled
 	 * motion is accumulated into a per-contact offset, so the reported position
 	 * is continuous across changes of the finger count and the offset simply
@@ -671,15 +734,49 @@ private:
 	{
 		auto it = m_mscale.find(index);
 		if (it == m_mscale.end()) {
-			m_mscale[index] = MotionScale {mean, Vector2<f64>::Zero()};
+			m_mscale[index] = MotionScale {
+				mean, Vector2<f64>::Zero(), m_gesture_generation, mean, false,
+			};
 			return mean;
 		}
 
 		MotionScale &m = it->second;
 		const Vector2<f64> delta = mean - m.last;
+
+		if (m.generation != m_gesture_generation) {
+			m.generation = m_gesture_generation;
+			m.origin = m.last;
+			m.recognised = false;
+		}
+
 		m.last = mean;
 
-		m.offset += delta * (this->motion_scale() - 1);
+		/*
+		 * The scale is for the gesture, not for its recognition. libinput decides what
+		 * two or more fingers are doing once each has moved a minimum distance from where
+		 * it was when the gesture began, and what they move until then is lost: it is not
+		 * scrolled later. Scaled from the start, that distance took the fingers 1 / scale
+		 * as far (3.3 mm for 1.5 mm at 0.45), and a slow scroll started noticeably late.
+		 * A swipe of three fingers has a second such distance behind libinput's: the
+		 * desktop only starts to follow it once the swipe has moved a little (GNOME Shell:
+		 * 16 units of unaccelerated motion, 1.5 mm on this scale).
+		 * So every contact moves at the start scale, 1 by default, until what has been
+		 * reported of it is past the start travel. One finger alone is never scaled.
+		 */
+		const f64 start_scale = this->start_scale();
+
+		if (!m.recognised) {
+			const Vector2<f64> travel {
+				(mean.x() - m.origin.x()) * m_width_mm,
+				(mean.y() - m.origin.y()) * m_height_mm,
+			};
+
+			m.recognised = travel.norm() * start_scale >= this->start_travel();
+		}
+
+		const f64 scale = m.recognised ? this->motion_scale() : start_scale;
+
+		m.offset += delta * (scale - 1);
 
 		Vector2<f64> out = mean + m.offset;
 		out.x() = std::clamp(out.x(), 0.0, 1.0);
