@@ -19,6 +19,8 @@ public:
 	 * Max normalized distance a contact may move between two consecutive frames
 	 * and still be tracked as the same contact. Farther apart means lift and
 	 * reposition: the contact gets a fresh index and emits no stale delta.
+	 * Positions are normalized by the width (x) and the height (y) of the
+	 * surface, so this is 15 % of the width for a move along x.
 	 */
 	T reposition_ceiling = static_cast<T>(0.15);
 

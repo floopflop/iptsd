@@ -11,6 +11,7 @@
 #include <contacts/config.hpp>
 #include <ipts/parser.hpp>
 
+#include <limits>
 #include <optional>
 #include <string>
 
@@ -70,6 +71,7 @@ public:
 	f64 contacts_size_thresh_max = 0.5;
 	f64 contacts_position_thresh_min = 0.04;
 	f64 contacts_position_thresh_max = 2;
+	f64 contacts_reposition_ceiling = 0.15;	/* in widths / heights of the surface; <= 0: none */
 	f64 contacts_orientation_thresh_min = 1;
 	f64 contacts_orientation_thresh_max = 15;
 	f64 contacts_size_min = 0.2;
@@ -154,6 +156,12 @@ public:
 		// Remember lost contacts as long as the daemon holds their slots.
 		config.tracking.grace_ms = this->touchpad_lift_grace_ms;
 
+		// Without a ceiling every distance has to pass, but not the infinity that marks
+		// the pairs which are taken or out of reach.
+		config.tracking.reposition_ceiling = this->contacts_reposition_ceiling > 0
+			? this->contacts_reposition_ceiling
+			: std::numeric_limits<f64>::max();
+
 		config.stability.orientation_threshold = Vector2<f64> {
 			this->contacts_orientation_thresh_min / 180,
 			this->contacts_orientation_thresh_max / 180,
@@ -198,6 +206,7 @@ public:
 		       this->contacts_size_thresh_max == other.contacts_size_thresh_max &&
 		       this->contacts_position_thresh_min == other.contacts_position_thresh_min &&
 		       this->contacts_position_thresh_max == other.contacts_position_thresh_max &&
+		       this->contacts_reposition_ceiling == other.contacts_reposition_ceiling &&
 		       this->contacts_orientation_thresh_min == other.contacts_orientation_thresh_min &&
 		       this->contacts_orientation_thresh_max == other.contacts_orientation_thresh_max &&
 		       this->contacts_size_min == other.contacts_size_min &&
