@@ -1,0 +1,17 @@
+[Unit]
+Description=Restart the Intel Precise Touch & Stylus Daemon after resume
+Documentation=https://github.com/linux-surface/iptsd
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+# The firmware of a touchpad can fall back to its mouse mode over a suspend (Surface Laptop 7: no
+# gestures, a twitchy pointer) while its hidraw node stays, and with the node the running daemon:
+# no udev event starts anything. A daemon that starts again switches the mode. systemctl matches
+# the pattern against the loaded units, so only instances that run are restarted: one that was
+# stopped stays stopped, and with no instance at all this does nothing and exits 0. The '-'
+# ignores a failure of the restart itself.
+ExecStart=-/usr/bin/systemctl restart 'iptsd@*.service'
+
+[Install]
+WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

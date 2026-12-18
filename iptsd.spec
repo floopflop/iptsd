@@ -75,5 +75,7 @@ kernel driver, and sends them back to the kernel using uinput devices.
 %{_bindir}/iptsd-show
 %{_bindir}/iptsd-systemd
 %{_unitdir}/iptsd@.service
+%{_unitdir}/iptsd-resume.service
+%{_unitdir}/*.target.wants/iptsd-resume.service
 %{_udevrulesdir}/50-iptsd.rules
 %{_datadir}/iptsd/*

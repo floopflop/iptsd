@@ -47,6 +47,22 @@ if service_manager.contains('systemd')
 		install_data(unit, install_dir: unitdir)
 		install_data(rule, install_dir: rulesdir)
 
+		# The unit that restarts the daemon after resume, enabled the way "systemctl enable"
+		# would do it. With a meson that cannot install links it has to be enabled by hand.
+		install_data('systemd/iptsd-resume.service', install_dir: unitdir)
+
+		if meson.version().version_compare('>=0.61')
+			foreach target : ['suspend', 'hibernate', 'hybrid-sleep', 'suspend-then-hibernate']
+				install_symlink(
+					'iptsd-resume.service',
+					pointing_to: '../iptsd-resume.service',
+					install_dir: unitdir / target + '.target.wants',
+				)
+			endforeach
+		else
+			warning('iptsd-resume.service is installed but not enabled (meson < 0.61)')
+		endif
+
 		install_data(
 			'scripts/iptsd-systemd',
 			install_dir: bindir,
