@@ -235,6 +235,9 @@ private:
 		case protocol::report::Type::Button:
 			this->parse_button(sub);
 			break;
+		case protocol::report::Type::ForceButton:
+			this->parse_force_button(sub);
+			break;
 		default:
 			// TODO: Add handler for unknown data and wire up debug tools
 			break;
@@ -477,6 +480,35 @@ private:
 
 		if (this->on_button)
 			this->on_button(button);
+	}
+
+	/*!
+	 * Parses the button state of a touchpad that measures force.
+	 *
+	 * Haptic touchpads (Surface Laptop 7) have no button that moves, and never send the
+	 * button report. The firmware measures the force on the pad, decides by itself when
+	 * that is a click, and says so in every frame: 48 bytes with the force in grams
+	 * (i16 at 0), six floats for the force sensors, the button (byte 0x1d), and the
+	 * thresholds that the firmware compares the force with (u16 at 0x20 and 0x22).
+	 *
+	 * @param[in] reader The chunk of data allocated to the report frame.
+	 */
+	void parse_force_button(Reader &reader) const
+	{
+		const auto bytes = reader.subspan<u8>(reader.size());
+
+		// Leave frames of an unknown layout alone.
+		if (bytes.size() < 0x24)
+			return;
+
+		const bool pressed = bytes[0x1d] != 0;
+
+		if (this->on_button) {
+			samples::Button button {};
+			button.active = pressed;
+			button.pressure = pressed ? 1.0 : 0.0;
+			this->on_button(button);
+		}
 	}
 };
 
